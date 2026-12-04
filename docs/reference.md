@@ -532,7 +532,25 @@ HOI4 Mod Setup downloads the archive itself, so its copy has no mark.
 
 ### By hand
 
-Unpack the archive somewhere on your `PATH` (or note its full path), then check the setup:
+Each archive holds one folder, named like the archive, with `hoi4-imagegen`, `hoi4-imagegen-mcp` and the licence files. Put the two programs where your terminal can find them.
+
+Windows (PowerShell, with the version you downloaded in place of `<version>`):
+
+```powershell
+Expand-Archive -Path "$HOME\Downloads\hoi4-imagegen-<version>-x86_64-pc-windows-msvc.zip" -DestinationPath "$env:LOCALAPPDATA\Programs"
+```
+
+Then add the unpacked folder, `%LOCALAPPDATA%\Programs\hoi4-imagegen-<version>-x86_64-pc-windows-msvc`, to your `PATH`: search Windows for **Edit environment variables for your account**, select **Path**, choose **Edit**, then **New**. Open a new terminal afterwards.
+
+macOS and Linux (replace `<archive>` with the file you downloaded):
+
+```sh
+tar -xzf <archive>.tar.gz
+mkdir -p ~/.local/bin
+cp <archive>/hoi4-imagegen <archive>/hoi4-imagegen-mcp ~/.local/bin/
+```
+
+If `~/.local/bin` is not on your `PATH` (the default on macOS), add it in your shell profile. Then check the setup:
 
 ```sh
 hoi4-imagegen --project-root path/to/your/mod doctor
