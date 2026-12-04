@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::store::data_dir;
 
 /// Bump when the note's substance changes.
-pub const RISK_NOTE_VERSION: u32 = 6;
+pub const RISK_NOTE_VERSION: u32 = 7;
 
 /// The note, shown before the browser opens.
 pub const RISK_NOTE: &str = "\
@@ -24,11 +24,11 @@ ChatGPT login: read this once before signing in.
   Whether this use fits OpenAI's terms has not been confirmed.
 * Running many generations at once, or from several tools that all present as Codex, can make OpenAI revoke
   every Codex sign-in on your account, which also signs you out of Codex itself. This happened on 2026-11-02.
-  hoi4-imagegen sends up to ten requests at a time on your machine (across every process; set
-  HOI4_IMAGEGEN_CHATGPT_CONCURRENCY to change it, 1 for one at a time, and confirm any number above ten with
+  hoi4-imagegen sends up to eleven requests at a time on your machine (across every process; set
+  HOI4_IMAGEGEN_CHATGPT_CONCURRENCY to change it, 1 for one at a time, and confirm any number above eleven with
   concurrency_confirmed = true in .hoi4-imagegen/config.toml). Each of those slots waits at least 20 seconds
-  between its requests, and every slot backs off when OpenAI says to slow down. After a rate limit, the route
-  falls back to one request at a time on the machine for six hours. If the server does revoke the sign-in,
+  between its requests. When OpenAI says to slow down, every slot waits as long as it asks (at most five
+  minutes), and the route climbs back from one request at a time in steps. If the server does revoke the sign-in,
   hoi4-imagegen records it, stops calling, and tells you to run `hoi4-imagegen login` again. After you sign in
   it carries on, but every sign-out lowers the number of requests at once by one, down to one, and that lower
   limit stays until you run `hoi4-imagegen reset-concurrency`. When the MCP server sees the server sign you out,

@@ -116,17 +116,18 @@ The family's rules already describe vanilla's form, so the brief only names the 
 |---|---|
 | `not signed in: run hoi4-imagegen login` | There are no stored tokens. Run `hoi4-imagegen login`, or use another provider |
 | `the backend rejected the token (401): sign in again`, or the access token expired with no refresh token | The sign-in is no longer valid. Run `hoi4-imagegen login` again |
-| `rate limited by the ChatGPT plan (429)` | You hit your plan's limits. Wait and retry with the same `idempotency_key`, or use an API provider |
+| `rate limited by the ChatGPT plan (429)` | The server asked the route to wait, and it still refused after three more tries. Every request on your machine waits for the server's retry time. Retry with the same `idempotency_key`, or use an API provider |
 | `the ChatGPT plan's usage limit is reached` | The plan's usage limit is spent. Wait for it to reset, or use an API provider |
-| `warning: the ChatGPT-login route dropped to one request at a time` | After a rate limit, the route sends one request at a time on your machine for six hours. Nothing to do: it goes back to several at a time on its own, at the time the warning names |
-| `every ChatGPT-login slot on this machine is in use` | Other hoi4-imagegen requests used every slot for 10 minutes. Try again shortly. `HOI4_IMAGEGEN_CHATGPT_CONCURRENCY` (default 10, more than 10 needs `HOI4_IMAGEGEN_CHATGPT_CONCURRENCY_CONFIRMED=1`) sets how many requests may run at once |
+| `warning: the ChatGPT-login route is climbing back after a rate limit` | Nothing to do: after the server's retry time the route goes 1, 2, 4, 8 and back to your number, one step per clean batch |
+| `warning: the ChatGPT-login route dropped to one request at a time` | The backend twice could not verify model access. It goes back to several at a time on its own, at the time the warning names |
+| `every ChatGPT-login slot on this machine is in use` | Other hoi4-imagegen requests used every slot for 10 minutes. Try again shortly. `HOI4_IMAGEGEN_CHATGPT_CONCURRENCY` (default 11, more than 11 needs `HOI4_IMAGEGEN_CHATGPT_CONCURRENCY_CONFIRMED=1`) sets how many requests may run at once |
 | `the provider's safety system refused this image` (a moderation block) | The brief or a reference was refused. Change the brief or the references and plan again. |
 | The backend ran another model, another effort, or did not say what it ran | The image was refused and not used. The route accepts only `gpt-6-luna`, at the effort it asked for (or the backend's default after the named efforts were refused). Retry later. If it keeps happening, the backend may have changed, so report it |
 | A plan that names a different model for the ChatGPT login | Refused at plan time. Leave `model` out |
 | The image looks low quality or has an odd size | The route cannot force image quality. The backend's image tool chooses quality and size. Regenerate, or use an API provider where you set `quality` |
 | `retry class reconcile_first` after an error | A call may have gone through. Run `hoi4.image_cancel` with `reconcile: true` before retrying |
 | `uncertain_previous_attempt` for an idempotency key | An earlier attempt with that key was cut off and may have been charged. Check the provider's usage page, then retire the key with `hoi4.image_cancel` and `{idempotency_key, abandon: true}`, or use a new key. The ledger records the abandonment |
-| The ChatGPT route keeps failing | `doctor` shows the route's recorded state without making a request: a revoked sign-in, how many requests may run at once and any fall back to one at a time, the reasoning efforts the backend refused and when they are tried again, the last request and any rate-limit wait |
+| The ChatGPT route keeps failing | `doctor` shows the route's recorded state without making a request: a revoked sign-in, how many requests may run at once and any hold, climb or fall back to fewer, the reasoning efforts the backend refused and when they are tried again, the last request and any rate-limit wait |
 | A provider is missing from `doctor` | For an API provider, the key variable is not set and Setup's credential store has none (on macOS Setup's store is not read unless `HOI4_IMAGEGEN_SETUP_KEYCHAIN=1`). Set the variable in the environment that starts your AI client |
 
 ### Processing and validation
@@ -167,7 +168,7 @@ The family's rules already describe vanilla's form, so the brief only names the 
 * Project state is in `.hoi4-imagegen/`: `config.toml`, `styles/`, style packs in `packs/`, plans, `ledger.jsonl` and records. The ledger is an append-only list of every reference, setting, hash, reviewer and output. `hoi4.image_ledger` reads it.
 * Working files are in `docs/assets/<feature>/`: source, processed images, prompts, contact sheets and `gfx_handoff.md`.
 * The server writes no log file. Its standard error carries messages for a person, and your AI client shows them in its MCP log.
-* `HOI4_IMAGEGEN_CHATGPT_CONCURRENCY` sets how many ChatGPT-login requests run at once on the machine (default 10; a number above 10 needs a confirmation, see docs/chatgpt-login.md). `hoi4-imagegen reset-concurrency` clears the learned limit that sign-outs by the server set. The slot locks and `route-state.json` are in your user data folder, next to the sign-in.
+* `HOI4_IMAGEGEN_CHATGPT_CONCURRENCY` sets how many ChatGPT-login requests run at once on the machine (default 11; a number above 11 needs a confirmation, see docs/chatgpt-login.md). `hoi4-imagegen reset-concurrency` clears the learned limit that sign-outs by the server set. The slot locks and `route-state.json` are in your user data folder, next to the sign-in.
 * `HOI4_IMAGEGEN_RECORD_RESPONSES=<folder>` saves each raw ChatGPT-backend response. Use it only to make a fixture, and read the files before sharing them.
 * Your sign-in and risk-note record are in your user data folder, never in the project.
 
