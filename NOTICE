@@ -25,6 +25,11 @@ The sprite audit and the lossless `.gfx` registration link two crates of the sha
 
 Not covered by this license:
 
+  * The reference images in docs/gallery/big/vanilla, tno and tfr are not ours.
+    They come from Hearts of Iron IV (Paradox Interactive), The New Order: Last
+    Days of Europe (TNO Team) and The Fire Rises (its mod team), are shown only
+    for comparison with generated examples and remain with their owners. Do not
+    reuse them.
   * Hearts of Iron IV and its artwork belong to Paradox Interactive. This tool reads
     an installed game's files for calibration and style statistics and never copies
     game files into a mod.
