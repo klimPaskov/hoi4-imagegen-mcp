@@ -412,8 +412,8 @@ mod tests {
     #[test]
     fn the_risk_note_warns_about_concurrent_use_and_says_what_the_tool_now_does() {
         assert!(RISK_NOTE.contains("revoke") && RISK_NOTE.contains("every Codex sign-in") && RISK_NOTE.contains("signs you out of Codex"));
-        assert!(RISK_NOTE.contains("up to ten requests at a time") && RISK_NOTE.contains("HOI4_IMAGEGEN_CHATGPT_CONCURRENCY"));
-        assert!(RISK_NOTE.contains("falls back to one request at a time"));
+        assert!(RISK_NOTE.contains("up to eleven requests at a time") && RISK_NOTE.contains("HOI4_IMAGEGEN_CHATGPT_CONCURRENCY"));
+        assert!(RISK_NOTE.contains("climbs back from one request at a time in steps"));
         assert!(RISK_NOTE.contains(&format!("{} seconds", crate::route::MIN_GAP_SECS)));
         let text = run_with("risk-note", &MapEnv::from_pairs(&[(crate::store::PATH_ENV, "x.json")]), &FixedClock(0)).unwrap();
         assert_eq!(text, RISK_NOTE, "`login-risk-note` prints the same note `login` shows");

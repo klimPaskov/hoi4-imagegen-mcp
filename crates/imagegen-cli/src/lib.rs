@@ -594,7 +594,7 @@ fn route_text(r: &Value) -> Option<String> {
             r["concurrency"]["reset"].as_str().unwrap_or("hoi4-imagegen reset-concurrency")
         ));
     }
-    let above = r["concurrency"]["needs_confirmation_above"].as_u64().unwrap_or(10);
+    let above = r["concurrency"]["needs_confirmation_above"].as_u64().unwrap_or(11);
     if configured > above && r["concurrency"]["confirmed"] != json!(true) {
         t.push_str(&format!(
             "  warning: {configured} at once were asked for, but more than {above} needs your confirmation (concurrency_confirmed = true beside concurrency in .hoi4-imagegen/config.toml), so the route uses {above}\n"
@@ -644,6 +644,12 @@ fn route_text(r: &Value) -> Option<String> {
     }
     if let Some(n) = r["expired_refusals"].as_u64().filter(|n| *n > 0) {
         t.push_str(&format!("  {n} older refusal(s) have expired and will be tried again\n"));
+    }
+    if let Some(h) = r["hold"].as_str() {
+        t.push_str(&format!("  hold: {h}\n"));
+    }
+    if let Some(m) = r["ramp"]["message"].as_str() {
+        t.push_str(&format!("  ramp: {m}\n"));
     }
     if let Some(b) = r["rate_limit"].as_object() {
         t.push_str(&format!(
@@ -1040,17 +1046,17 @@ mod tests {
         note_route_state(&mut s, &env, now);
         let text = doctor_text(&s);
         assert!(text.contains("sign-in revoked by the server: YES"));
-        // the revocation lowered the learned limit from 10 to 9, and the doctor says so
-        assert!(text.contains("requests at once: 9 (configured 10)"), "{text}");
-        assert!(text.contains("warning: the learned limit is 9 at once, lowered by one at each of the 1 sign-outs by the server"), "{text}");
+        // the revocation lowered the learned limit from 11 to 10, and the doctor says so
+        assert!(text.contains("requests at once: 10 (configured 11)"), "{text}");
+        assert!(text.contains("warning: the learned limit is 10 at once, lowered by one at each of the 1 sign-outs by the server"), "{text}");
         assert!(text.contains("hoi4-imagegen reset-concurrency"), "{text}");
         assert!(s["chatgpt_login"]["route"]["fallback"].is_null(), "no fall back to one at a time");
-        assert_eq!(s["chatgpt_login"]["route"]["concurrency"]["learned_limit"], json!(9));
+        assert_eq!(s["chatgpt_login"]["route"]["concurrency"]["learned_limit"], json!(10));
         // the learned limit does not expire
         let mut s = json!({"chatgpt_login": {"state": "signed in"}});
         note_route_state(&mut s, &env, now - 10 + 30 * 86_400);
         let text = doctor_text(&s);
-        assert!(text.contains("requests at once: 9 (configured 10)"), "{text}");
+        assert!(text.contains("requests at once: 10 (configured 11)"), "{text}");
     }
 
     #[test]
@@ -1082,7 +1088,7 @@ mod tests {
         note_route_state(&mut s, &env, now);
         let text = doctor_text(&s);
         assert!(
-            text.contains("requests at once: 1 (configured 10)")
+            text.contains("requests at once: 1 (configured 11)")
                 && text.contains("warning: the ChatGPT-login route dropped to one request at a time"),
             "{text}"
         );

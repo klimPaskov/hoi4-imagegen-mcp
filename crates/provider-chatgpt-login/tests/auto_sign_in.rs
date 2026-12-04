@@ -245,14 +245,14 @@ fn status_waits_for_the_sign_in_and_the_landing_clears_everything_and_a_new_revo
     assert!(m.route().report(&setting, NOW + 120)["sign_in"].is_null());
     wait_for("the listener to end", || !m.route().sign_in_owner_alive());
     // the learned limit of the sign-out stays (decision D-141)
-    assert_eq!(m.route().state().learned_limit(), Some(9));
+    assert_eq!(m.route().state().learned_limit(), Some(10));
     // a later revocation is a new one: a new page opens, once
     m.server_signs_out();
     generate(&p);
     assert_eq!(browser.pages(), 2);
     browser.finish_page();
     wait_for("the second sign-in", || m.route().state().sign_in.is_none() && m.route().state().revoked.is_none());
-    assert_eq!(m.route().state().learned_limit(), Some(8));
+    assert_eq!(m.route().state().learned_limit(), Some(9));
 }
 
 #[test]
