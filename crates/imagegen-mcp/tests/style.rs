@@ -437,7 +437,7 @@ fn real_game() -> Option<PathBuf> {
 }
 
 fn real_chaos_redux() -> Option<PathBuf> {
-    let p = PathBuf::from("C:/Users/klimp/OneDrive/Documents/Paradox Interactive/Hearts of Iron IV/mod/chaos_redux");
+    let p = PathBuf::from(std::env::var_os("HOI4_IMAGEGEN_TEST_CHAOS_REDUX")?);
     p.join("descriptor.mod").is_file().then_some(p)
 }
 

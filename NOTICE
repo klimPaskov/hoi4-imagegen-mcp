@@ -23,8 +23,19 @@ The sprite audit and the lossless `.gfx` registration link two crates of the sha
   Used as an unmodified Git dependency pinned in the workspace Cargo.toml. Linked into the
   binaries, it stays under the Apache License 2.0; this repository's own code stays MIT.
 
+Credits for the reference images in docs/gallery/big, with thanks:
+
+  * The New Order: Last Days of Europe, by the TNO Team (docs/gallery/big/tno).
+  * The Fire Rises, by The Fire Rises mod team (docs/gallery/big/tfr).
+  * Hearts of Iron IV, by Paradox Interactive (docs/gallery/big/vanilla).
+
 Not covered by this license:
 
+  * The reference images in docs/gallery/big/vanilla, tno and tfr are not ours.
+    They come from Hearts of Iron IV (Paradox Interactive), The New Order: Last
+    Days of Europe (TNO Team) and The Fire Rises (its mod team), are shown only
+    for comparison with generated examples and remain with their owners. Do not
+    reuse them.
   * Hearts of Iron IV and its artwork belong to Paradox Interactive. This tool reads
     an installed game's files for calibration and style statistics and never copies
     game files into a mod.
