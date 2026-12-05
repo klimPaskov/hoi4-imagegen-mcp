@@ -1,0 +1,7 @@
+# Reviewed exceptions for `cargo audit`. Each entry says why it is accepted and when to remove it.
+[advisories]
+ignore = [
+    # `time` stack exhaustion when parsing. It is a build-time dependency only (tract-linalg's code
+    # templates), and tract-linalg 0.21 caps it below the fixed 0.3.47. Remove once tract allows it.
+    "RUSTSEC-2026-0009",
+]
