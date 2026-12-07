@@ -21,7 +21,7 @@
 | `src/login.js` (255 lines) | Browser sign-in: OAuth with PKCE, loopback callback on port 1455 | `crates/provider-chatgpt-login/src/{oauth,cli}.rs` (same flow, same crate), run as `hoi4-imagegen login` |
 | `src/codex.js` (119 lines) | `POST` to the ChatGPT Codex `responses` endpoint, force the image tool, parse the event stream | `crates/provider-chatgpt-login/src/provider.rs` (same crate). The documented providers are in `crates/imagegen-providers` |
 | `src/banner.js`, `src/banner.txt`, `scripts/build-banner.mjs`, `assets/*.png` | Terminal banner and artwork | Dropped. The two PNGs have no separate license statement and are not copied |
-| `install.sh`, `AGENT-INSTALL.md`, `QUICKSTART.md` | Per-client installers and a paste-in agent prompt | Dropped. Replaced by GitHub release archives, the HOI4 Mod Setup component that installs them per project, and `hoi4-imagegen doctor` |
+| `install.sh`, `AGENT-INSTALL.md`, `QUICKSTART.md` | Per-client installers and a paste-in agent prompt | Dropped. Replaced by GitHub release archives, the HOI4 Agentic Setup component that installs them per project, and `hoi4-imagegen doctor` |
 | `skill/gptimage/SKILL.md` | Reference-first workflow for the agent | `skill/hoi4-imagegen/SKILL.md`. The workflow text (ask for references, keep them in `references/`, feed feedback back in, one image per call) is reused in spirit. The Pinterest and Dribbble sourcing advice is not reused: it conflicts with the kit's source and rights rules |
 | `README.md`, `package.json`, `package-lock.json`, `.gitignore` | Docs and Node packaging | `README.md` and the Cargo workspace |
 | `LICENSE` | MIT | Kept, with our line added |

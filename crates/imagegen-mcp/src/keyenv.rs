@@ -1,4 +1,4 @@
-//! API keys saved by HOI4 Mod Setup, read from the operating system credential store.
+//! API keys saved by HOI4 Agentic Setup, read from the operating system credential store.
 //!
 //! An AI client starts `hoi4-imagegen-mcp` itself, so Setup cannot hand it a key through the environment without
 //! writing the secret into a project file, which it never does. Setup keeps the keys in the user's credential store

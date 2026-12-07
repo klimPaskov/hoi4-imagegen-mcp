@@ -672,7 +672,7 @@ fn doctor_text(s: &Value) -> String {
         s["server"]["version"].as_str().unwrap_or("?"),
         s["project_root"].as_str().unwrap_or("?")
     ));
-    t.push_str("Providers (keys are read from environment variables or HOI4 Mod Setup's credential store):\n");
+    t.push_str("Providers (keys are read from environment variables or HOI4 Agentic Setup's credential store):\n");
     for p in s["providers"].as_array().into_iter().flatten() {
         let id = p["id"].as_str().unwrap_or("?");
         let keys = p["key_env"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" or ")).unwrap_or_default();

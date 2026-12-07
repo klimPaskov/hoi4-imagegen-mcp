@@ -5,7 +5,7 @@ description: Make Hearts of Iron IV graphical assets (45 families: 41 still ones
 
 # hoi4-imagegen
 
-Use the `hoi4_imagegen` MCP (tools `hoi4.image_*`). It owns canvas sizes, alpha, margins, DDS or TGA export, naming, versions and provenance, and it runs the processing of every family itself: the report card with its vanilla-fitted shadow, the achievement triplet, the advisor card from the mod's template, the portrait crop with the bundled YuNet detector, the flag ladder, the focus `_shine` sprite, frame strips, and a flat opaque picture for the opaque families. Do not build a second image pipeline, do not run Python image tools by hand for an asset the tool makes, and do not write DDS files or sprite names by hand. HOI4 Mod Setup installs the binary and the project MCP entry. In the Agentic HOI4 Modding Kit, the `hoi4-feature-assets` skill keeps the source rules, naming and handoff rules this loop follows.
+Use the `hoi4_imagegen` MCP (tools `hoi4.image_*`). It owns canvas sizes, alpha, margins, DDS or TGA export, naming, versions and provenance, and it runs the processing of every family itself: the report card with its vanilla-fitted shadow, the achievement triplet, the advisor card from the mod's template, the portrait crop with the bundled YuNet detector, the flag ladder, the focus `_shine` sprite, frame strips, and a flat opaque picture for the opaque families. Do not build a second image pipeline, do not run Python image tools by hand for an asset the tool makes, and do not write DDS files or sprite names by hand. HOI4 Agentic Setup installs the binary and the project MCP entry. In the Agentic HOI4 Modding Kit, the `hoi4-feature-assets` skill keeps the source rules, naming and handoff rules this loop follows.
 
 ## Tools
 * `hoi4.image_status`, `hoi4.image_families` (the catalogue: every family's measured spec, the mod's override, its style sources), `hoi4.image_references`.
@@ -31,7 +31,7 @@ Use the `hoi4_imagegen` MCP (tools `hoi4.image_*`). It owns canvas sizes, alpha,
 
 ## Providers
 * The ChatGPT login is the default local provider once you have run `hoi4-imagegen login` (a browser sign-in and a one-time risk note). Every image runs on gpt-6-luna at high reasoning effort, and the route refuses a response whose model or effort differs. The backend's own image tool chooses the quality and size, which the route cannot force, so check the pixels. It calls an undocumented backend that OpenAI does not support for other tools, and it is never part of a hosted deployment.
-* Documented providers stay available: `OPENAI_API_KEY`, `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), `FAL_KEY`, and a ComfyUI endpoint. Keys come from the environment, or from HOI4 Mod Setup's credential store when the variable is not set: never type one into chat, a file or a command. A plan with an explicit `provider` wins over the default.
+* Documented providers stay available: `OPENAI_API_KEY`, `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), `FAL_KEY`, and a ComfyUI endpoint. Keys come from the environment, or from HOI4 Agentic Setup's credential store when the variable is not set: never type one into chat, a file or a command. A plan with an explicit `provider` wins over the default.
 
 ## The loop (one asset at a time)
 1. `hoi4.image_status`. Check that a provider is signed in or has its key, and that the model is not retired or deprecated.
