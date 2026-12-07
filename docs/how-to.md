@@ -30,7 +30,7 @@ Other commands:
 * `hoi4-imagegen login-status` shows whether you are signed in, the account and the plan.
 * `hoi4-imagegen logout` removes the tokens.
 * `hoi4-imagegen login-risk-note` prints the note only.
-* An agent, or HOI4 Mod Setup, can call the MCP tool `hoi4.image_login` instead. It opens the same browser sign-in with no terminal.
+* An agent, or HOI4 Agentic Setup, can call the MCP tool `hoi4.image_login` instead. It opens the same browser sign-in with no terminal.
 
 Once you are signed in, the ChatGPT login is the default provider for this machine. A plan that names a provider uses that one instead.
 

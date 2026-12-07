@@ -478,7 +478,7 @@ The check is a gate, not a verdict. Art that looks wrong in a way these features
 
 When a plan names no provider, the first ready one in this order is used: ChatGPT login, OpenAI, Gemini, fal, ComfyUI. A `provider` in the plan, a style profile or `[defaults]` in the project config wins.
 
-Keys come from the environment first. If a variable is not set, the tool reads the key HOI4 Mod Setup saved in the operating system credential store, once per key and process. On macOS that lookup is off by default, because the Keychain asks for the login password whenever a different program reads an item (an MCP server cannot answer that dialog). Set `HOI4_IMAGEGEN_SETUP_KEYCHAIN=1` to turn it on, or `0` to turn it off elsewhere. A project file can choose models and endpoints but cannot send a key to a new host. Model ids retire quickly, so ids, limits and prices live in dated tables under `crates/imagegen-providers/data/`, and a retired model is refused before any request.
+Keys come from the environment first. If a variable is not set, the tool reads the key HOI4 Agentic Setup saved in the operating system credential store, once per key and process. On macOS that lookup is off by default, because the Keychain asks for the login password whenever a different program reads an item (an MCP server cannot answer that dialog). Set `HOI4_IMAGEGEN_SETUP_KEYCHAIN=1` to turn it on, or `0` to turn it off elsewhere. A project file can choose models and endpoints but cannot send a key to a new host. Model ids retire quickly, so ids, limits and prices live in dated tables under `crates/imagegen-providers/data/`, and a retired model is refused before any request.
 
 ### The ChatGPT login
 
@@ -524,11 +524,11 @@ On macOS a browser marks the download as quarantined, and `tar` passes the mark 
 xattr -d com.apple.quarantine hoi4-imagegen hoi4-imagegen-mcp
 ```
 
-HOI4 Mod Setup downloads the archive itself, so its copy has no mark.
+HOI4 Agentic Setup downloads the archive itself, so its copy has no mark.
 
-### With HOI4 Mod Setup
+### With HOI4 Agentic Setup
 
-[HOI4 Mod Setup](https://github.com/klimPaskov/HOI4-Mod-Setup) installs the release per project and writes the project-level MCP entries for your coding tools, under the server id `hoi4_imagegen`. From Setup 0.9.2 the image step is one **Install hoi4-imagegen** checkbox, other backends sit under **Use another backend**, and after setup the Ready screen opens the ChatGPT sign-in by itself. It keeps API keys in the credential store.
+[HOI4 Agentic Setup](https://github.com/klimPaskov/HOI4-Mod-Setup) installs the release per project and writes the project-level MCP entries for your coding tools, under the server id `hoi4_imagegen`. From Setup 0.9.2 the image step is one **Install hoi4-imagegen** checkbox, other backends sit under **Use another backend**, and after setup the Ready screen opens the ChatGPT sign-in by itself. It keeps API keys in the credential store.
 
 ### By hand
 

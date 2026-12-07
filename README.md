@@ -41,7 +41,7 @@ Ask your coding agent for a focus icon, an event picture, a portrait, a flag or 
 >
 > HOI4 Imagegen is one piece of **[Agentic HOI4 Modding](https://github.com/klimPaskov/Agentic-HOI4-Modding)**, the full workflow for building HOI4 mods with a coding agent.
 >
-> * **[HOI4 Mod Setup](https://github.com/klimPaskov/HOI4-Mod-Setup/releases/latest)** installs HOI4 Imagegen into each mod project, writes the MCP entries for your coding tools and offers the ChatGPT sign-in.
+> * **[HOI4 Agentic Setup](https://github.com/klimPaskov/HOI4-Mod-Setup/releases/latest)** installs HOI4 Imagegen into each mod project, writes the MCP entries for your coding tools and offers the ChatGPT sign-in.
 > * **[Agentic HOI4 Modding](https://github.com/klimPaskov/Agentic-HOI4-Modding)**, the kit of skills, agents and an offline wiki, drives it: its art skills and agents plan the assets and call the `hoi4.image_*` tools.
 > * **[HOI4 Agent Tools](https://github.com/klimPaskov/hoi4-agent-tools)** works beside it: the same agent writes focus trees, events and maps there, and HOI4 Imagegen's audit uses its engine to trace every sprite.
 
@@ -71,7 +71,7 @@ See many more in the [gallery](docs/gallery/big/README.md): every family beside 
 
 ## Quick start
 
-1. **Install it.** The easy way is [HOI4 Mod Setup](https://github.com/klimPaskov/HOI4-Mod-Setup/releases/latest) 0.9.2 or later: tick **Install hoi4-imagegen** on the image step. Setup downloads the [latest release](https://github.com/klimPaskov/hoi4-imagegen-mcp/releases/latest) (<!-- latest-release -->v0.4.8<!-- /latest-release -->) for your computer, checks its SHA-256, installs it in your mod and then opens the ChatGPT sign-in in your browser by itself. Other backends are under **Use another backend**. To install by hand, download the archive for your platform from the [releases](https://github.com/klimPaskov/hoi4-imagegen-mcp/releases) (Windows, macOS and Linux, `SHA256SUMS` included) and follow the [by-hand steps](docs/reference.md#by-hand) to unpack it and add it to your `PATH`.
+1. **Install it.** The easy way is [HOI4 Agentic Setup](https://github.com/klimPaskov/HOI4-Mod-Setup/releases/latest) 0.9.2 or later: tick **Install hoi4-imagegen** on the image step. Setup downloads the [latest release](https://github.com/klimPaskov/hoi4-imagegen-mcp/releases/latest) (<!-- latest-release -->v0.4.8<!-- /latest-release -->) for your computer, checks its SHA-256, installs it in your mod and then opens the ChatGPT sign-in in your browser by itself. Other backends are under **Use another backend**. To install by hand, download the archive for your platform from the [releases](https://github.com/klimPaskov/hoi4-imagegen-mcp/releases) (Windows, macOS and Linux, `SHA256SUMS` included) and follow the [by-hand steps](docs/reference.md#by-hand) to unpack it and add it to your `PATH`.
 2. **Sign in once** with your ChatGPT account, and no API key is needed. Setup does this step for you. By hand it is one command, which opens the browser, with nothing to type or confirm:
 
    ```sh
@@ -134,7 +134,7 @@ Every tool is also on the command line: `hoi4-imagegen call <tool> '<json>'`. Th
 | fal | `FAL_KEY` |
 | ComfyUI | an endpoint in the project config |
 
-Once you have signed in, the ChatGPT login is the default provider on your machine. A provider named in a plan, a style profile or the project config wins. Keys come from the environment, or from the credential store where HOI4 Mod Setup saved them, and are never written into a project file.
+Once you have signed in, the ChatGPT login is the default provider on your machine. A provider named in a plan, a style profile or the project config wins. Keys come from the environment, or from the credential store where HOI4 Agentic Setup saved them, and are never written into a project file.
 
 **Which image model.** The ChatGPT sign-in route uses ChatGPT's current image model, and the backend picks it. The OpenAI API route defaults to GPT-Image 2.6 Flare for icons and small sprites and GPT-Image 2.6 Sunburst for edits, larger images, portraits, animations and model references. A model you name always wins.
 

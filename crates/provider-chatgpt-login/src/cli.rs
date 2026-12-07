@@ -75,7 +75,7 @@ pub fn run_with(action: &str, env: &dyn EnvSource, clock: &dyn Clock) -> Result<
     }
 }
 
-/// Start a sign-in from a long-running local host (the MCP server, which HOI4 Mod Setup or an agent can ask): open
+/// Start a sign-in from a long-running local host (the MCP server, which HOI4 Agentic Setup or an agent can ask): open
 /// the browser and return at once with the address, while a background thread waits for the callback, stores the
 /// tokens and records the note as accepted. A second start while one is waiting fails, because the callback port is
 /// taken. `open` opens the address (the default browser in production).
