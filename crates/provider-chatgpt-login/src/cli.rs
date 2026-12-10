@@ -263,7 +263,19 @@ pub fn status_text_at(store: &CredentialStore, now: i64) -> Result<String, Strin
         Some(s) => format!("\nsign-in: the page opened at {} was not finished: run `hoi4-imagegen login`", s.started_at),
         None => String::new(),
     };
-    let warning = format!("{}{lowered}{sign_in}", route.active_fallback(now).map(|f| format!("\nwarning: {}", f.message())).unwrap_or_default());
+    let plan = route.plan_limit.as_ref().map(|l| format!("\nwarning: {}", l.message(now))).unwrap_or_default();
+    let climb = route.ramp.as_ref().map(|r| format!("\nwarning: {}", r.message())).unwrap_or_default();
+    let usage = route
+        .plan_usage
+        .as_ref()
+        .map(|u| route::plan_usage_text(u, now))
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\nplan usage: {t}"))
+        .unwrap_or_default();
+    let warning = format!(
+        "{}{plan}{climb}{usage}{lowered}{sign_in}",
+        route.active_fallback(now).map(|f| format!("\nwarning: {}", f.message())).unwrap_or_default()
+    );
     if let Some(msg) = route.revoked_message() {
         return Ok(format!("{msg}\nno request is made until you sign in again{warning}\nstored in: {}", store.location()));
     }

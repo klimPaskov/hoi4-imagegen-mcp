@@ -194,11 +194,18 @@ impl ChatGptLoginProvider {
         }
     }
 
-    /// The plan's usage-limit message holds like a 429, for the longest hold when it names no time.
-    fn record_usage_limit(&self, guard: &RouteGuard, resp: &HttpResponse) -> Result<(), ProviderError> {
-        let hold = route::retry_after_secs(resp.header("retry-after"), &resp.body, route::MAX_RETRY_AFTER_SECS);
-        guard.record_limit(self.now_secs(), hold, "usage_limit")?;
-        Ok(())
+    /// The plan's usage-limit message: hold until the reset it names (see [`route::plan_limit`]). Returns the plain
+    /// sentence for the error.
+    fn record_usage_limit(&self, guard: &RouteGuard, resp: &HttpResponse) -> Result<String, ProviderError> {
+        let now = self.now_secs();
+        let usage = route::plan_usage(&|name: &str| resp.header(name).map(str::to_string), now);
+        let limit = route::plan_limit(&resp.body, usage.as_ref(), now).unwrap_or(route::PlanLimit {
+            window: "usage window".into(),
+            reset_epoch: None,
+            at_epoch: now,
+        });
+        guard.record_plan_limit(&limit)?;
+        Ok(limit.message(now))
     }
 
     fn now_secs(&self) -> i64 {
@@ -406,6 +413,18 @@ impl ChatGptLoginProvider {
             // Stamp before sending, so a request that dies mid-flight still spaces out the next one.
             guard.stamp_request(self.now_secs())?;
             let resp = send(&*self.transport, &self.policy, &http)?;
+            let now = self.now_secs();
+            let usage = route::plan_usage(&|name: &str| resp.header(name).map(str::to_string), now);
+            if let Some(u) = usage.clone() {
+                guard.record_plan_usage(u)?;
+            }
+            // a used-up plan window is not a short rate limit: hold until its reset, then the full number at once
+            if resp.status == 429 {
+                if let Some(limit) = route::plan_limit(&resp.body, usage.as_ref(), now) {
+                    guard.record_plan_limit(&limit)?;
+                    return Err(usage_limit_error(&limit.message(now)).with_status(429));
+                }
+            }
             if resp.status == 429 {
                 // the server's own retry time holds every caller on the machine, then the route climbs back in steps
                 let hold = route::retry_after_secs(resp.header("retry-after"), &resp.body, route::DEFAULT_RETRY_AFTER_SECS);
@@ -438,9 +457,8 @@ impl ChatGptLoginProvider {
             s if is_effort_refusal(&String::from_utf8_lossy(&resp.body)) => {
                 return Ok(Attempt::EffortRefused(format!("HTTP {s}: {}", short(&String::from_utf8_lossy(&resp.body)))));
             }
-            s if route::is_usage_limit(&String::from_utf8_lossy(&resp.body)) => {
-                self.record_usage_limit(guard, &resp)?;
-                return Err(usage_limit_error(&format!("HTTP {s}")));
+            _ if route::is_usage_limit(&String::from_utf8_lossy(&resp.body)) => {
+                return Err(usage_limit_error(&self.record_usage_limit(guard, &resp)?));
             }
             _ if route::is_model_access_unverified(&String::from_utf8_lossy(&resp.body)) => {
                 return Err(self.model_access_error(guard));
@@ -454,8 +472,8 @@ impl ChatGptLoginProvider {
                 return Ok(Attempt::EffortRefused(msg.to_string()));
             }
             if let Some(msg) = e.strip_prefix(BACKEND_ERROR_PREFIX).filter(|m| route::is_usage_limit(m)) {
-                self.record_usage_limit(guard, &resp)?;
-                return Err(usage_limit_error(&short(msg)));
+                let said = self.record_usage_limit(guard, &resp)?;
+                return Err(usage_limit_error(&format!("{said} ({})", short(msg))));
             }
             // the same message as an error event, or as the detail of a failed image call
             if [BACKEND_ERROR_PREFIX, FAILED_PREFIX].iter().any(|p| e.strip_prefix(p).is_some_and(route::is_model_access_unverified)) {
@@ -659,7 +677,7 @@ fn usage_limit_error(detail: &str) -> ProviderError {
     ProviderError::new(
         ErrorKind::RateLimited,
         RetryClass::RequiresAuthorization,
-        format!("the ChatGPT plan's usage limit is reached, so no image was made; wait for the plan to reset or use an API provider ({detail})"),
+        format!("{detail}. No image was made: wait for the reset, or use an API provider"),
     )
 }
 

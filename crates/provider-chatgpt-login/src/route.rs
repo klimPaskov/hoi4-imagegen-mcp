@@ -126,6 +126,23 @@ pub struct Hold {
     /// The same instant in epoch seconds. `None` stands until the file is removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until_epoch: Option<i64>,
+    /// For a plan limit: the used-up window ("5-hour window", "weekly window").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// For a plan limit: the server gave no reset time, so `until_epoch` is only the next try.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset_unknown: bool,
+}
+
+impl Hold {
+    /// The plan limit this hold stands for, if it is one.
+    fn plan_limit(&self) -> Option<PlanLimit> {
+        (self.reason == PLAN_LIMIT_REASON).then(|| PlanLimit {
+            window: self.window.clone().unwrap_or_else(|| window_name(None)),
+            reset_epoch: if self.reset_unknown { None } else { self.until_epoch },
+            at_epoch: 0,
+        })
+    }
 }
 
 /// The hold file, if there is one. One that cannot be read or parsed counts as a hold without an end.
@@ -142,6 +159,9 @@ fn read_hold(dir: &Path) -> Option<Hold> {
 /// wait it out ([`RouteGuard::next_allowed`]).
 pub fn hold_message(dir: &Path, now: i64) -> Option<String> {
     let hold = read_hold(dir)?;
+    if let Some(limit) = hold.plan_limit().filter(|_| hold.until_epoch.is_some_and(|u| u > now + MAX_RETRY_AFTER_SECS)) {
+        return Some(format!("{}. Nothing was sent. `{END_RATE_LIMIT_COMMAND}` ends the hold early", limit.message(now)));
+    }
     let ends = match hold.until_epoch {
         Some(until) if until <= now + MAX_RETRY_AFTER_SECS => return None,
         Some(until) => format!("until {}", rfc3339_utc(until)),
@@ -160,8 +180,34 @@ fn write_limit_hold(dir: &Path, now: i64, until: i64, code: &str) -> Result<(), 
     if later || hold_message(dir, now).is_some() {
         return Ok(());
     }
+    write_hold(
+        dir,
+        &Hold { reason: code.to_string(), at: Some(rfc3339_utc(now)), until: Some(rfc3339_utc(until)), until_epoch: Some(until), ..Hold::default() },
+    )
+}
+
+/// Write a plan limit's hold: until the reset, or [`MAX_RETRY_AFTER_SECS`] when the server gave none. It replaces a
+/// short hold the tool wrote, never a person's.
+fn write_plan_hold(dir: &Path, now: i64, limit: &PlanLimit) -> Result<(), String> {
+    if read_hold(dir).is_some_and(|h| !matches!(h.reason.as_str(), "http_429" | "usage_limit" | PLAN_LIMIT_REASON)) {
+        return Ok(());
+    }
+    let until = limit.reset_epoch.unwrap_or(now + MAX_RETRY_AFTER_SECS);
+    write_hold(
+        dir,
+        &Hold {
+            reason: PLAN_LIMIT_REASON.to_string(),
+            at: Some(rfc3339_utc(now)),
+            until: Some(rfc3339_utc(until)),
+            until_epoch: Some(until),
+            window: Some(limit.window.clone()),
+            reset_unknown: limit.reset_epoch.is_none(),
+        },
+    )
+}
+
+fn write_hold(dir: &Path, hold: &Hold) -> Result<(), String> {
     let path = dir.join(HOLD_FILE);
-    let hold = Hold { reason: code.to_string(), at: Some(rfc3339_utc(now)), until: Some(rfc3339_utc(until)), until_epoch: Some(until) };
     let bytes = serde_json::to_vec_pretty(&hold).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &path)).map_err(|e| format!("cannot write {}: {e}", path.display()))
@@ -201,6 +247,138 @@ impl Ramp {
             self.code, self.at, self.level
         )
     }
+}
+
+/// The hold-file reason of a plan usage limit (the plan's 5-hour or weekly window is used up).
+pub const PLAN_LIMIT_REASON: &str = "plan_limit";
+
+/// One usage window of the ChatGPT plan, as the backend reports it in the `x-codex-primary-*` and
+/// `x-codex-secondary-*` headers. Holds no secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanWindow {
+    pub used_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_minutes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_epoch: Option<i64>,
+}
+
+impl PlanWindow {
+    /// "5-hour window", "weekly window", or the length in minutes.
+    pub fn name(&self) -> String {
+        window_name(self.window_minutes)
+    }
+}
+
+fn window_name(minutes: Option<i64>) -> String {
+    match minutes {
+        Some(300) => "5-hour window".into(),
+        Some(10_080) => "weekly window".into(),
+        Some(m) if m > 0 && m % 1440 == 0 => format!("{}-day window", m / 1440),
+        Some(m) if m > 0 && m % 60 == 0 => format!("{}-hour window", m / 60),
+        Some(m) if m > 0 => format!("{m}-minute window"),
+        _ => "usage window".into(),
+    }
+}
+
+/// The plan's usage as the last answer reported it. Holds no secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<PlanWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<PlanWindow>,
+    pub seen_epoch: i64,
+}
+
+/// The plan usage in an answer's headers, if it carries any.
+pub fn plan_usage(header: &dyn Fn(&str) -> Option<String>, now: i64) -> Option<PlanUsage> {
+    let num = |name: &str| header(name).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
+    let window = |which: &str| {
+        let used = num(&format!("x-codex-{which}-used-percent"))?;
+        let minutes = num(&format!("x-codex-{which}-window-minutes")).map(|m| m as i64);
+        let reset = num(&format!("x-codex-{which}-reset-at"))
+            .map(|r| r as i64)
+            .or_else(|| num(&format!("x-codex-{which}-reset-after-seconds")).map(|s| now + s.ceil() as i64));
+        Some(PlanWindow { used_percent: used, window_minutes: minutes, reset_epoch: reset })
+    };
+    let (primary, secondary) = (window("primary"), window("secondary"));
+    (primary.is_some() || secondary.is_some()).then_some(PlanUsage { primary, secondary, seen_epoch: now })
+}
+
+/// A used-up plan window: which one, and when it resets if the answer says so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanLimit {
+    pub window: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_epoch: Option<i64>,
+    pub at_epoch: i64,
+}
+
+/// Whether an answer says the plan's usage limit is reached, rather than a short rate limit: an error of type
+/// `usage_limit_reached` (or a message about the usage limit), or a window the headers report as 100 percent used.
+/// The reset time comes from the body (`resets_at`, `resets_in_seconds`), else from the used-up window's header.
+pub fn plan_limit(body: &[u8], usage: Option<&PlanUsage>, now: i64) -> Option<PlanLimit> {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let e = if v["error"].is_object() { &v["error"] } else { &v };
+    let typed = e["type"].as_str().or_else(|| e["code"].as_str()).is_some_and(|t| t.contains("usage_limit"));
+    let worded = is_usage_limit(&String::from_utf8_lossy(body));
+    let full: Vec<&PlanWindow> =
+        usage.into_iter().flat_map(|u| [u.primary.as_ref(), u.secondary.as_ref()]).flatten().filter(|w| w.used_percent >= 100.0).collect();
+    if !typed && !worded && full.is_empty() {
+        return None;
+    }
+    let body_reset = e["resets_at"]
+        .as_f64()
+        .map(|r| r as i64)
+        .or_else(|| e["resets_in_seconds"].as_f64().filter(|s| *s > 0.0).map(|s| now + s.ceil() as i64))
+        .filter(|r| *r > now);
+    // the used-up window that resets last is the one that holds
+    let window = full.iter().max_by_key(|w| w.reset_epoch.unwrap_or(0)).copied();
+    let reset_epoch = body_reset.or_else(|| window.and_then(|w| w.reset_epoch)).filter(|r| *r > now);
+    Some(PlanLimit { window: window.map_or_else(|| window_name(None), PlanWindow::name), reset_epoch, at_epoch: now })
+}
+
+/// "2 h 10 min", "4 min", "30 s".
+fn span(secs: i64) -> String {
+    let secs = secs.max(0);
+    match (secs / 3600, (secs % 3600 + 59) / 60) {
+        (0, 0) => format!("{secs} s"),
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+impl PlanLimit {
+    /// The plain sentence for errors and status, e.g. "ChatGPT plan limit reached (5-hour window): resets at
+    /// 2026-12-10T16:42:00Z, in 2 h 10 min".
+    pub fn message(&self, now: i64) -> String {
+        let window = if self.window == "weekly window" {
+            "ChatGPT weekly limit reached".to_string()
+        } else {
+            format!("ChatGPT plan limit reached ({})", self.window)
+        };
+        match self.reset_epoch {
+            Some(r) if r > now => format!("{window}: resets at {} (UTC), in {}", rfc3339_utc(r), span(r - now)),
+            Some(_) => format!("{window}: the reset time the server gave has passed, so the next request tries again"),
+            None => format!("{window}: reset time not given by the server; the route tries again in {} minutes", MAX_RETRY_AFTER_SECS / 60),
+        }
+    }
+}
+
+/// The used percentage of both plan windows, for status, e.g. "5-hour window 87% used (resets in 1 h 5 min), weekly
+/// window 40% used".
+pub fn plan_usage_text(u: &PlanUsage, now: i64) -> String {
+    [u.primary.as_ref(), u.secondary.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|w| {
+            let reset = w.reset_epoch.filter(|r| *r > now).map(|r| format!(" (resets in {})", span(r - now))).unwrap_or_default();
+            format!("{} {:.0}% used{reset}", w.name(), w.used_percent)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The sentence every revoked report starts with is built here, so status, doctor and generation agree.
@@ -333,6 +511,12 @@ pub struct RouteState {
     /// The way back up after a rate limit, while the route is below its configured number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ramp: Option<Ramp>,
+    /// The plan's usage window that is used up, until a request succeeds after its reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_limit: Option<PlanLimit>,
+    /// The plan's usage as the last answer reported it in its headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_usage: Option<PlanUsage>,
     /// One request at a time after a model-access error, if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Fallback>,
@@ -416,6 +600,21 @@ impl RouteState {
         limit
     }
 
+    /// Record a used-up plan window: every caller holds until its reset (the next try in [`MAX_RETRY_AFTER_SECS`] when
+    /// the server named no reset), then the route goes straight back to its full number. There is no ramp: the plan
+    /// resets whole. A later reset moves the hold, an earlier one never shortens it.
+    pub fn record_plan_limit(&mut self, limit: &PlanLimit) -> RateLimit {
+        let now = limit.at_epoch;
+        let until = limit.reset_epoch.unwrap_or(now + MAX_RETRY_AFTER_SECS);
+        let running = self.rate_limit.as_ref().filter(|r| r.retry_after_epoch > now).map_or(0, |r| r.retry_after_epoch);
+        let failures = self.rate_limit.as_ref().map_or(0, |r| r.failures) + 1;
+        let out = RateLimit { failures, retry_after_epoch: until.max(running) };
+        self.rate_limit = Some(out.clone());
+        self.ramp = None;
+        self.plan_limit = Some(limit.clone());
+        out
+    }
+
     /// Record a successful request. A clean batch (as many successes as the level) doubles the level, until it reaches
     /// the configured number again. An answer that arrives during a hold was sent before the limit and counts for nothing.
     pub fn record_success(&mut self, configured: usize, now: i64) {
@@ -423,6 +622,7 @@ impl RouteState {
             return;
         }
         self.rate_limit = None;
+        self.plan_limit = None;
         let full = self.learned_limit().map_or(configured, |l| configured.min(l));
         let Some(r) = self.ramp.as_mut() else { return };
         r.successes += 1;
@@ -677,6 +877,8 @@ pub fn report(state: &RouteState, setting: &ConcurrencySetting, now: i64) -> Val
     if let Some(r) = &state.ramp {
         reasons.push(r.message());
     }
+    let plan_limit = state.plan_limit.as_ref().map(|l| l.message(now));
+    reasons.extend(plan_limit.clone());
     let sign_in = state.sign_in.as_ref().map(|s| {
         let (name, message) = match &s.outcome {
             None if now < s.expires_epoch => (
@@ -727,6 +929,19 @@ pub fn report(state: &RouteState, setting: &ConcurrencySetting, now: i64) -> Val
         },
         "fallback": fallback,
         "ramp": state.ramp.as_ref().map(|r| json!({"level": r.level, "successes": r.successes, "code": r.code, "at": r.at, "message": r.message()})),
+        "plan_limit": state.plan_limit.as_ref().map(|l| json!({
+            "window": l.window,
+            "resets_at": l.reset_epoch.map(rfc3339_utc),
+            "resets_in_secs": l.reset_epoch.map(|r| (r - now).max(0)),
+            "message": plan_limit,
+            "end": END_RATE_LIMIT_COMMAND,
+        })),
+        "plan_usage": state.plan_usage.as_ref().map(|u| json!({
+            "text": plan_usage_text(u, now),
+            "primary": u.primary,
+            "secondary": u.secondary,
+            "seen_at": rfc3339_utc(u.seen_epoch),
+        })),
         "model_access_unverified": model_access,
         "last_request_at": last.map(rfc3339_utc),
         "last_request_ago_secs": last.map(|t| (now - t).max(0)),
@@ -870,12 +1085,13 @@ impl Route {
         self.update(|st| {
             had |= st.rate_limit.take().is_some();
             had |= st.ramp.take().is_some();
+            had |= st.plan_limit.take().is_some();
             if st.fallback.as_ref().is_some_and(|f| f.reason == FALLBACK_RATE_LIMIT) {
                 st.fallback = None;
                 had = true;
             }
         })?;
-        if read_hold(dir).is_some_and(|h| h.reason == "http_429" || h.reason == "usage_limit") {
+        if read_hold(dir).is_some_and(|h| matches!(h.reason.as_str(), "http_429" | "usage_limit" | PLAN_LIMIT_REASON)) {
             let path = dir.join(HOLD_FILE);
             with_state_lock(dir, true, || fs::remove_file(&path).map_err(|e| format!("cannot remove {}: {e}", path.display())))?;
             had = true;
@@ -1050,6 +1266,21 @@ impl RouteGuard {
         with_state_lock(&self.dir, true, || write_limit_hold(&self.dir, now_secs, limit.retry_after_epoch, code))
             .map_err(|e| ProviderError::new(ErrorKind::Transport, RetryClass::Terminal, e))?;
         Ok(limit)
+    }
+
+    /// Record a used-up plan window and write its hold (see [`RouteState::record_plan_limit`]).
+    pub fn record_plan_limit(&self, limit: &PlanLimit) -> Result<RateLimit, ProviderError> {
+        let mut out = None;
+        self.update(|s| out = Some(s.record_plan_limit(limit)))?;
+        let rl = out.ok_or_else(|| ProviderError::new(ErrorKind::Transport, RetryClass::Terminal, "the plan limit was not recorded"))?;
+        with_state_lock(&self.dir, true, || write_plan_hold(&self.dir, limit.at_epoch, limit))
+            .map_err(|e| ProviderError::new(ErrorKind::Transport, RetryClass::Terminal, e))?;
+        Ok(rl)
+    }
+
+    /// Keep the plan usage an answer reported, so status can show it before the limit is reached.
+    pub fn record_plan_usage(&self, usage: PlanUsage) -> Result<(), ProviderError> {
+        self.update(|s| s.plan_usage = Some(usage))
     }
 
     /// Record a successful request on the way back up.

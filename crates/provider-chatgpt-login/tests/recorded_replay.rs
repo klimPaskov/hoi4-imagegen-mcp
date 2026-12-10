@@ -118,18 +118,19 @@ fn a_backend_failure_injected_mid_stream_is_surfaced() {
     let (d, f, p) = replay(200, body, None);
     let e = p.generate(&request(), &CallContext::new()).unwrap_err();
     assert!(e.message.contains("usage limit"), "{}", e.message);
-    // the usage limit is a rate limit: nothing is made, the route holds and then climbs back from one at a time
+    // the plan's usage limit: nothing is made, and the message says honestly that the server named no reset
     assert_eq!((e.kind, e.retry), (ErrorKind::RateLimited, RetryClass::RequiresAuthorization));
-    assert!(e.message.contains("; warning: the ChatGPT-login route is climbing back after a rate limit (usage_limit)"), "{}", e.message);
+    assert!(e.message.starts_with("ChatGPT plan limit reached (usage window): reset time not given by the server"), "{}", e.message);
     let state = provider_chatgpt_login::route::Route::new(Some(d.path().to_path_buf())).state();
-    assert!(state.fallback.is_none());
-    assert_eq!(state.ramp.map(|r| (r.level, r.code)), Some((1, "usage_limit".to_string())));
-    assert_eq!(state.rate_limit.map(|r| r.retry_after_epoch), Some(1_793_561_534 + 300), "no time named: the longest hold");
+    assert!(state.fallback.is_none() && state.ramp.is_none(), "a plan limit has no ramp");
+    assert_eq!(state.plan_limit.map(|l| l.reset_epoch), Some(None));
+    assert_eq!(state.rate_limit.map(|r| r.retry_after_epoch), Some(1_793_561_534 + 300), "no time named: the next try in five minutes");
 
-    // the next image, the unchanged recording, waits, is made in one slot and says so
+    // the next image, the unchanged recording, waits out the hold and is made with no warning
     f.clear_route(Method::Post, BACKEND_PATH).respond(Method::Post, BACKEND_PATH, 200, &[("content-type", "text/event-stream")], RECORDED);
     let out = p.generate(&request(), &no_sleep()).unwrap();
-    assert!(out.notes.iter().any(|n| n.starts_with("warning: the ChatGPT-login route is climbing back")), "{:?}", out.notes);
+    assert!(!out.notes.iter().any(|n| n.starts_with("warning:")), "{:?}", out.notes);
+    assert!(provider_chatgpt_login::route::Route::new(Some(d.path().to_path_buf())).state().plan_limit.is_none(), "a success ends it");
 }
 
 #[test]

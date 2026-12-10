@@ -342,6 +342,74 @@ impl Rig {
     }
 }
 
+/// A used-up plan window, in the shape the backend uses (`error.type = usage_limit_reached` with `resets_at`, and the
+/// `x-codex-*` usage headers). INJECTED with invented values; the success is the recorded one.
+#[test]
+fn a_used_up_5_hour_window_holds_until_its_reset_then_the_full_number_at_once() {
+    let rig = Rig::new(None);
+    let reset = NOW + 2 * 3600 + 10 * 60;
+    rig.fixture.clear_route(Method::Post, BACKEND_PATH);
+    let body = format!(r#"{{"error":{{"type":"usage_limit_reached","message":"limit reached","resets_at":{reset},"plan_type":"plus"}}}}"#);
+    let headers = [
+        ("x-codex-primary-used-percent", "100.0"),
+        ("x-codex-primary-window-minutes", "300"),
+        ("x-codex-secondary-used-percent", "41.0"),
+        ("x-codex-secondary-window-minutes", "10080"),
+    ];
+    rig.fixture.respond(Method::Post, BACKEND_PATH, 429, &headers, body.as_str());
+    let (waited, out) = rig.timed();
+    let e = out.unwrap_err();
+    assert_eq!((waited, rig.backend_calls(), e.status), (0, 1, Some(429)), "no retry against a used-up plan");
+    assert!(e.message.starts_with("ChatGPT plan limit reached (5-hour window): resets at "), "{}", e.message);
+    assert!(e.message.contains("in 2 h 10 min"), "{}", e.message);
+    assert_eq!(rig.hold_until(), reset);
+    let st = rig.route().state();
+    assert!(st.ramp.is_none() && st.fallback.is_none(), "no ramp and no six hours");
+
+    // until the reset every call is refused at once, and nothing is sent
+    let (waited, out) = rig.timed();
+    assert!(out.unwrap_err().message.contains("Nothing was sent"));
+    assert_eq!((waited, rig.backend_calls()), (0, 1));
+    let status =
+        route::report(&rig.route().state(), &route::concurrency_setting(&imagegen_core::config::MapEnv::from_pairs(&[]), None, None), NOW + 60);
+    assert!(status["plan_limit"]["message"].as_str().unwrap().contains("in 2 h 9 min"), "{status}");
+    assert_eq!(status["plan_usage"]["text"], "5-hour window 100% used, weekly window 41% used");
+
+    // after the reset the recorded success goes through and the route uses its full number at once
+    rig.fixture.clear_route(Method::Post, BACKEND_PATH);
+    rig.fixture.respond(
+        Method::Post,
+        BACKEND_PATH,
+        200,
+        &[("x-codex-primary-used-percent", "1.0"), ("x-codex-primary-window-minutes", "300")],
+        RECORDED,
+    );
+    rig.clock.0.store(reset, Ordering::SeqCst);
+    rig.timed().1.expect("the recorded success after the reset");
+    assert_eq!(rig.at_once(), 11);
+    let st = rig.route().state();
+    assert!(st.plan_limit.is_none() && st.rate_limit.is_none());
+    assert_eq!(st.plan_usage.and_then(|u| u.primary).map(|w| w.used_percent), Some(1.0));
+}
+
+#[test]
+fn a_weekly_limit_says_so_and_a_missing_reset_time_is_said_honestly() {
+    let rig = Rig::new(None);
+    rig.fixture.clear_route(Method::Post, BACKEND_PATH);
+    let headers = [("x-codex-secondary-used-percent", "100"), ("x-codex-secondary-window-minutes", "10080")];
+    rig.fixture.respond(Method::Post, BACKEND_PATH, 429, &headers, r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":90000}}"#);
+    let e = rig.timed().1.unwrap_err();
+    assert!(e.message.starts_with("ChatGPT weekly limit reached: resets at "), "{}", e.message);
+    assert!(e.message.contains("in 25 h"), "{}", e.message);
+
+    let rig = Rig::new(None);
+    rig.fixture.clear_route(Method::Post, BACKEND_PATH);
+    rig.fixture.respond(Method::Post, BACKEND_PATH, 429, &[], r#"{"error":{"type":"usage_limit_reached"}}"#);
+    let e = rig.timed().1.unwrap_err();
+    assert!(e.message.contains("reset time not given by the server"), "{}", e.message);
+    assert_eq!(rig.hold_until(), NOW + route::MAX_RETRY_AFTER_SECS, "the next try, not a guess");
+}
+
 /// The 429 itself is INJECTED (not recorded); the success is the recorded one.
 #[test]
 fn a_429_with_retry_after_30_holds_about_30_seconds_and_then_ramps() {

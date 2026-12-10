@@ -656,6 +656,12 @@ fn route_text(r: &Value) -> Option<String> {
     if let Some(m) = r["ramp"]["message"].as_str() {
         t.push_str(&format!("  ramp: {m}\n"));
     }
+    if let Some(m) = r["plan_limit"]["message"].as_str() {
+        t.push_str(&format!("  plan limit: {m}\n"));
+    }
+    if let Some(u) = r["plan_usage"]["text"].as_str().filter(|u| !u.is_empty()) {
+        t.push_str(&format!("  plan usage: {u} (as of {})\n", r["plan_usage"]["seen_at"].as_str().unwrap_or("?")));
+    }
     if let Some(b) = r["rate_limit"].as_object() {
         t.push_str(&format!(
             "  rate limit backoff: {} answer(s) of 429 in a row, no request before {}\n",
