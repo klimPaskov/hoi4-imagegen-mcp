@@ -239,8 +239,14 @@ mod tests {
     fn processed(complete: bool) -> ProcessedRecord {
         use crate::chain::Recipe;
         use crate::process::{Op, StepRecord};
-        let step =
-            |op: Op, i: &str, o: &str| StepRecord { op, input_sha256: i.into(), output_sha256: o.into(), output_size: [100, 88], engine: "t".into() };
+        let step = |op: Op, i: &str, o: &str| StepRecord {
+            op,
+            input_sha256: i.into(),
+            output_sha256: o.into(),
+            output_size: [100, 88],
+            engine: "t".into(),
+            keyed_enclosed_regions: None,
+        };
         let mut steps = vec![step(Op::TrimToSubject { min_alpha: 16 }, "src", "t")];
         if complete {
             steps.push(step(Op::FitSubject { width: 100, height: 88, margin: 2, min_alpha: 16 }, "t", "out"));
