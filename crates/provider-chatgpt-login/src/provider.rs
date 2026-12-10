@@ -12,7 +12,7 @@ use imagegen_core::error::RetryClass;
 use imagegen_core::hashing::{Clock, SystemClock};
 use imagegen_providers::common::{b64, b64_decode, data_url, status_error};
 use imagegen_providers::sizing::choose_size;
-use imagegen_providers::transport::{send, HostPolicy, HttpRequest, HttpTransport};
+use imagegen_providers::transport::{send, HostPolicy, HttpRequest, HttpResponse, HttpTransport};
 use imagegen_providers::types::{
     AlphaSupport, CallContext, CostEstimate, CostModel, ErrorKind, Funding, ImageProvider, ImageRequest, ModelInfo, ModelStatus, ProviderDescriptor,
     ProviderError, ProviderOutput, SizeRule, TABLES_RETRIEVED,
@@ -157,9 +157,10 @@ impl ChatGptLoginProvider {
         self.route.state()
     }
 
-    /// The warning that the route dropped to one request at a time after a rate limit, while that holds.
+    /// The warning that the route runs below its configured number: a fall back, or the climb after a rate limit.
     pub fn fallback_notice(&self) -> Option<String> {
-        self.route.state().active_fallback(self.now_secs()).map(route::Fallback::message)
+        let state = self.route.state();
+        state.active_fallback(self.now_secs()).map(route::Fallback::message).or_else(|| state.ramp.as_ref().map(route::Ramp::message))
     }
 
     /// Add the fall-back warning to a generation's notes or to its error.
@@ -183,6 +184,28 @@ impl ChatGptLoginProvider {
             Some(r) => Err(route::revoked_error(r)),
             None => Ok(()),
         }
+    }
+
+    /// Refuse before anything is sent while `route-hold.json` stands. CLI and MCP calls both come through here.
+    fn refuse_if_held(&self, held: Option<String>) -> Result<(), ProviderError> {
+        match held {
+            Some(message) => Err(ProviderError::new(ErrorKind::RateLimited, RetryClass::RequiresAuthorization, message)),
+            None => Ok(()),
+        }
+    }
+
+    /// The plan's usage-limit message: hold until the reset it names (see [`route::plan_limit`]). Returns the plain
+    /// sentence for the error.
+    fn record_usage_limit(&self, guard: &RouteGuard, resp: &HttpResponse) -> Result<String, ProviderError> {
+        let now = self.now_secs();
+        let usage = route::plan_usage(&|name: &str| resp.header(name).map(str::to_string), now);
+        let limit = route::plan_limit(&resp.body, usage.as_ref(), now).unwrap_or(route::PlanLimit {
+            window: "usage window".into(),
+            reset_epoch: None,
+            at_epoch: now,
+        });
+        guard.record_plan_limit(&limit)?;
+        Ok(limit.message(now))
     }
 
     fn now_secs(&self) -> i64 {
@@ -299,8 +322,9 @@ impl ChatGptLoginProvider {
             )));
         }
         let size = self.prepare(req).ok();
-        // A recorded revocation ends the call before anything is sent or waited for.
+        // A recorded revocation or a hold ends the call before anything is sent or waited for.
         self.refuse_if_revoked(&self.route.state())?;
+        self.refuse_if_held(self.route.hold_message(self.now_secs()))?;
         // One slot of the route's N on this machine, across processes (W5-8). Held until this function returns, so the
         // effort ladder below runs its requests one after another in this slot and keeps the slot's pacing.
         let mut guard = self.route.acquire(&ctx.cancel, &*ctx.sleeper)?;
@@ -372,6 +396,7 @@ impl ChatGptLoginProvider {
         let (resp, creds) = loop {
             // the state may have changed while this call waited for a slot
             self.refuse_if_revoked(&guard.state())?;
+            self.refuse_if_held(guard.hold_message(self.now_secs()))?;
             // after a sign-out or a rate limit anywhere on the machine, only slot 0 may send
             guard.narrow(&ctx.cancel, &*ctx.sleeper)?;
             let wait_until = guard.next_allowed(self.now_secs());
@@ -388,11 +413,24 @@ impl ChatGptLoginProvider {
             // Stamp before sending, so a request that dies mid-flight still spaces out the next one.
             guard.stamp_request(self.now_secs())?;
             let resp = send(&*self.transport, &self.policy, &http)?;
+            let now = self.now_secs();
+            let usage = route::plan_usage(&|name: &str| resp.header(name).map(str::to_string), now);
+            if let Some(u) = usage.clone() {
+                guard.record_plan_usage(u)?;
+            }
+            // a used-up plan window is not a short rate limit: hold until its reset, then the full number at once
             if resp.status == 429 {
-                // the backoff is shared by every slot, and the route drops to one request at a time
-                let failures = guard.record_rate_limited(self.now_secs())?.failures;
+                if let Some(limit) = route::plan_limit(&resp.body, usage.as_ref(), now) {
+                    guard.record_plan_limit(&limit)?;
+                    return Err(usage_limit_error(&limit.message(now)).with_status(429));
+                }
+            }
+            if resp.status == 429 {
+                // the server's own retry time holds every caller on the machine, then the route climbs back in steps
+                let hold = route::retry_after_secs(resp.header("retry-after"), &resp.body, route::DEFAULT_RETRY_AFTER_SECS);
+                guard.record_limit(self.now_secs(), hold, "http_429")?;
                 if retries < RATE_LIMIT_MAX_RETRIES {
-                    // Back off (the next loop waits for retry_after_epoch while still holding a slot), then try again.
+                    // The next loop waits out the hold while still holding a slot, then tries again.
                     retries += 1;
                     continue;
                 }
@@ -400,9 +438,8 @@ impl ChatGptLoginProvider {
                     ErrorKind::RateLimited,
                     RetryClass::SafeSameInputs,
                     format!(
-                        "rate limited by the ChatGPT plan (429) after {} tries with growing waits; the next try is held back for {} seconds",
-                        retries + 1,
-                        route::backoff_secs(failures)
+                        "rate limited by the ChatGPT plan (429) after {} tries; every caller waits {hold} seconds before the next request",
+                        retries + 1
                     ),
                 )
                 .with_status(429));
@@ -411,11 +448,7 @@ impl ChatGptLoginProvider {
         };
         let secrets = vec![creds.access.clone()];
         match resp.status {
-            200 => {
-                if guard.state().rate_limit.is_some() {
-                    guard.update(|s| s.rate_limit = None)?;
-                }
-            }
+            200 => {}
             s if route::is_revocation(s, &resp.body) => {
                 let revoked = guard.record_revoked(self.now_secs(), s, &resp.body, "generation");
                 self.answer_revocation();
@@ -424,9 +457,8 @@ impl ChatGptLoginProvider {
             s if is_effort_refusal(&String::from_utf8_lossy(&resp.body)) => {
                 return Ok(Attempt::EffortRefused(format!("HTTP {s}: {}", short(&String::from_utf8_lossy(&resp.body)))));
             }
-            s if route::is_usage_limit(&String::from_utf8_lossy(&resp.body)) => {
-                guard.record_usage_limit(self.now_secs());
-                return Err(usage_limit_error(&format!("HTTP {s}")));
+            _ if route::is_usage_limit(&String::from_utf8_lossy(&resp.body)) => {
+                return Err(usage_limit_error(&self.record_usage_limit(guard, &resp)?));
             }
             _ if route::is_model_access_unverified(&String::from_utf8_lossy(&resp.body)) => {
                 return Err(self.model_access_error(guard));
@@ -440,8 +472,8 @@ impl ChatGptLoginProvider {
                 return Ok(Attempt::EffortRefused(msg.to_string()));
             }
             if let Some(msg) = e.strip_prefix(BACKEND_ERROR_PREFIX).filter(|m| route::is_usage_limit(m)) {
-                guard.record_usage_limit(self.now_secs());
-                return Err(usage_limit_error(&short(msg)));
+                let said = self.record_usage_limit(guard, &resp)?;
+                return Err(usage_limit_error(&format!("{said} ({})", short(msg))));
             }
             // the same message as an error event, or as the detail of a failed image call
             if [BACKEND_ERROR_PREFIX, FAILED_PREFIX].iter().any(|p| e.strip_prefix(p).is_some_and(route::is_model_access_unverified)) {
@@ -469,6 +501,8 @@ impl ChatGptLoginProvider {
             }
         })?;
         let (model, effort) = verify_model(&outcome, effort)?;
+        // a clean answer takes the ramp after a rate limit one step further
+        guard.record_success(self.now_secs())?;
         let reported_effort = outcome.effort.clone();
         let mut notes = vec![format!("ran on {model} at {effort} reasoning effort, as reported by the backend; usage is not reported")];
         if let Some(meta) = outcome.image_meta.as_object() {
@@ -643,7 +677,7 @@ fn usage_limit_error(detail: &str) -> ProviderError {
     ProviderError::new(
         ErrorKind::RateLimited,
         RetryClass::RequiresAuthorization,
-        format!("the ChatGPT plan's usage limit is reached, so no image was made; wait for the plan to reset or use an API provider ({detail})"),
+        format!("{detail}. No image was made: wait for the reset, or use an API provider"),
     )
 }
 
@@ -1105,6 +1139,24 @@ data: {\"type\":\"error\",\"error\":{\"message\":\"Invalid prompt.\"}}
         // the route backs off between tries; the sleeper only records, so this test does not really wait
         let ctx = CallContext { sleeper: Arc::new(crate::route::CountingSleeper::default()), ..CallContext::new() };
         assert_eq!(p.generate(&request(), &ctx).unwrap_err().kind, ErrorKind::RateLimited);
+    }
+
+    #[test]
+    fn a_hold_file_written_by_hand_stands_until_it_is_removed() {
+        let d = dir();
+        let path = d.path().join("route-hold.json");
+        let fixture = Arc::new(FixtureTransport::new());
+        let p = provider(&d, fixture.clone(), Some(creds(None)), 1_793_404_800);
+        for content in [r#"{"reason":"checking the route"}"#, "not json"] {
+            std::fs::write(&path, content).unwrap();
+            let e = p.generate(&request(), &CallContext::new()).unwrap_err();
+            assert!(e.message.contains("until the file is removed"), "{}", e.message);
+        }
+        std::fs::write(&path, r#"{"reason":"checking the route"}"#).unwrap();
+        assert!(p.route.hold_message(1_793_404_800).unwrap().contains("checking the route"));
+        assert!(fixture.requests().is_empty());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(p.route.hold_message(1_793_404_800), None);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Keeping the ChatGPT-login route polite: at most N requests at once on the machine, a minimum gap between the
-//! requests of each slot, backoff on 429, a fall back to one request at a time after a rate limit, a step down of the
+//! requests of each slot, a hold and a ramp back up after a rate limit, a step down of the
 //! number in use after every sign-out, and a durable record that the server revoked the sign-in.
 //!
 //! Background (incident, 2026-11-02, about 14:29 to 14:40 UTC): every Codex-client OAuth grant on the maintainer's
@@ -7,7 +7,9 @@
 //! likely trigger is concurrency, so from then until 0.3.2 the route sent one request at a time. A maintainer decision
 //! of 2026-11-05 (W5-8, a trial) allows up to three requests at once across the machine, configurable from 1 to 6.
 //! The sign-in then held at six at once from 2026-11-21 with no revocation, so a maintainer decision of 2026-11-23
-//! (D-141, 0.4.7) removes the fixed ceiling: with no setting the route sends up to ten at once, and a number above ten
+//! (D-141, 0.4.7) removes the fixed ceiling, and D-229 (2026-12-04) makes the default eleven and replaces the six hours
+//! at one request at a time after a rate limit by the server's retry time and a ramp: 1, 2, 4, 8, then the configured
+//! number, one step per clean batch. A number above eleven
 //! takes effect only after the user confirms it. A sign-out no longer holds the route at one request for hours: after
 //! the user signs in again it carries on, and every sign-out lowers the number in use by one, down to one. The
 //! lowered number is the learned limit: it is kept in the shared state until the user resets it.
@@ -25,10 +27,15 @@
 //!   reader can tell whether the process that opened the page is still listening.
 //! * `route-state.lock` carries a short-held lock around every read and every read-modify-write of the state file,
 //!   so several slot holders never lose each other's records.
-//! * `route-state.json` holds [`RouteState`]: the last request time of each slot (for pacing), the 429 backoff, the
-//!   fall back to one request at a time after a rate limit, the learned limit after sign-outs, the revocation
+//! * `route-state.json` holds [`RouteState`]: the last request time of each slot (for pacing), the rate limit and the
+//!   ramp back up after it, the model-access fall back, the learned limit after sign-outs, the revocation
 //!   record, refused efforts, the per-slot pauses and the record of "Unable to verify model access" answers. It
 //!   never contains a token, a header or a response body.
+//!
+//! * `route-hold.json` is where the retry time lives: no process sends a generation request before it. The tool writes
+//!   it on every rate or usage limit with the server's own retry time (at most [`MAX_RETRY_AFTER_SECS`]) and every
+//!   caller waits it out. A person or a script may write it too: without `until_epoch`, or with one further away than
+//!   [`MAX_RETRY_AFTER_SECS`], every call is refused instead of waiting ([`hold_message`]).
 //!
 //! Waiting for a slot or for the pacing gap honours the call's cancel token and uses the call's sleeper, so tests
 //! never really wait.
@@ -54,16 +61,16 @@ pub const MIN_GAP_SECS: i64 = 20;
 pub const LOCK_WAIT_MAX: Duration = Duration::from_secs(600);
 /// How often a waiting caller tries the slots again.
 pub const LOCK_POLL: Duration = Duration::from_millis(250);
-/// First backoff after a 429. Doubles with every further 429 in a row.
-pub const RATE_LIMIT_BACKOFF_BASE_SECS: i64 = 30;
-/// The backoff never grows beyond this.
-pub const RATE_LIMIT_BACKOFF_MAX_SECS: i64 = 300;
+/// The hold after a 429 that names no retry time.
+pub const DEFAULT_RETRY_AFTER_SECS: i64 = 60;
+/// No retry time from the server holds the route longer than this.
+pub const MAX_RETRY_AFTER_SECS: i64 = 300;
 /// How many times one generation is retried after a 429 before the error is returned.
 pub const RATE_LIMIT_MAX_RETRIES: u32 = 3;
-/// Requests at once on the machine when nothing is configured (maintainer decision D-141, 2026-11-23; three until 0.4.6).
-pub const DEFAULT_CONCURRENCY: usize = 10;
+/// Requests at once on the machine when nothing is configured (maintainer decision D-229, 2026-12-04; ten in 0.4.7 and 0.4.8).
+pub const DEFAULT_CONCURRENCY: usize = 11;
 /// A configured number above this takes effect only after the user confirmed it (decision D-141). There is no upper limit.
-pub const CONFIRMATION_ABOVE: usize = 10;
+pub const CONFIRMATION_ABOVE: usize = 11;
 /// Environment variable that sets the number of requests at once, 1 or more. It wins over the project config.
 pub const CONCURRENCY_ENV: &str = "HOI4_IMAGEGEN_CHATGPT_CONCURRENCY";
 /// Environment variable that confirms a number above [`CONFIRMATION_ABOVE`] (`1`, `true` or `yes`). The project config
@@ -73,8 +80,8 @@ pub const CONCURRENCY_CONFIRMED_ENV: &str = "HOI4_IMAGEGEN_CHATGPT_CONCURRENCY_C
 pub const AUTO_SIGN_IN_SECS: u64 = 3600;
 /// The command that clears the learned limit, so the route uses the configured number again.
 pub const RESET_COMMAND: &str = "hoi4-imagegen reset-concurrency";
-/// How long the route stays at one request at a time after the last sign-out or rate limit.
-pub const FALLBACK_HOLD_SECS: i64 = 6 * 3600;
+/// The command that ends the hold and the climb after a rate limit at once. A sign-out and its learned limit stay.
+pub const END_RATE_LIMIT_COMMAND: &str = "hoi4-imagegen end-rate-limit";
 /// A slot that got "Unable to verify model access" waits this long before its next request.
 pub const MODEL_ACCESS_PAUSE_SECS: i64 = 60;
 /// A second "Unable to verify model access" within this many seconds, anywhere on the machine, drops the route to
@@ -94,6 +101,7 @@ const STATE_LOCK_FILE: &str = "route-state.lock";
 const SIGN_IN_LOCK_FILE: &str = "route-signin.lock";
 const STATE_FILE: &str = "route-state.json";
 const STATE_VERSION: u32 = 2;
+const HOLD_FILE: &str = "route-hold.json";
 
 /// Fallback reason: the server signed the user out.
 pub const FALLBACK_SIGN_OUT: &str = "sign_out";
@@ -102,6 +110,280 @@ pub const FALLBACK_RATE_LIMIT: &str = "rate_limit";
 
 /// Fallback reason: the backend could not verify model access twice within [`MODEL_ACCESS_WINDOW_SECS`].
 pub const FALLBACK_MODEL_ACCESS: &str = "model_access_unverified";
+
+/// The content of `route-hold.json`. Holds no secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Hold {
+    /// Why the route is held: `http_429`, `usage_limit` or a person's own words.
+    #[serde(default)]
+    pub reason: String,
+    /// When it was written (RFC 3339, UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// When it ends (RFC 3339, UTC), for a reader. `until_epoch` decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// The same instant in epoch seconds. `None` stands until the file is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_epoch: Option<i64>,
+    /// For a plan limit: the used-up window ("5-hour window", "weekly window").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// For a plan limit: the server gave no reset time, so `until_epoch` is only the next try.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset_unknown: bool,
+}
+
+impl Hold {
+    /// The plan limit this hold stands for, if it is one.
+    fn plan_limit(&self) -> Option<PlanLimit> {
+        (self.reason == PLAN_LIMIT_REASON).then(|| PlanLimit {
+            window: self.window.clone().unwrap_or_else(|| window_name(None)),
+            reset_epoch: if self.reset_unknown { None } else { self.until_epoch },
+            at_epoch: 0,
+        })
+    }
+}
+
+/// The hold file, if there is one. One that cannot be read or parsed counts as a hold without an end.
+fn read_hold(dir: &Path) -> Option<Hold> {
+    let unreadable = |reason: &str| Hold { reason: reason.into(), ..Hold::default() };
+    match fs::read(dir.join(HOLD_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(unreadable("the hold file cannot be read")),
+        Ok(bytes) => Some(serde_json::from_slice(&bytes).unwrap_or_else(|_| unreadable("the hold file is not valid JSON"))),
+    }
+}
+
+/// Why a request is refused now, or `None`. A hold that ends within [`MAX_RETRY_AFTER_SECS`] refuses nothing: callers
+/// wait it out ([`RouteGuard::next_allowed`]).
+pub fn hold_message(dir: &Path, now: i64) -> Option<String> {
+    let hold = read_hold(dir)?;
+    if let Some(limit) = hold.plan_limit().filter(|_| hold.until_epoch.is_some_and(|u| u > now + MAX_RETRY_AFTER_SECS)) {
+        return Some(format!("{}. Nothing was sent. `{END_RATE_LIMIT_COMMAND}` ends the hold early", limit.message(now)));
+    }
+    let ends = match hold.until_epoch {
+        Some(until) if until <= now + MAX_RETRY_AFTER_SECS => return None,
+        Some(until) => format!("until {}", rfc3339_utc(until)),
+        None => "until the file is removed".to_string(),
+    };
+    Some(format!(
+        "ChatGPT-login requests are on hold {ends} ({}). Nothing was sent. To lift the hold early, remove {}",
+        hold.reason,
+        dir.join(HOLD_FILE).display()
+    ))
+}
+
+/// Write the retry time of a limit. A hold that refuses calls, written by a person, is left as it is.
+fn write_limit_hold(dir: &Path, now: i64, until: i64, code: &str) -> Result<(), String> {
+    let later = read_hold(dir).and_then(|h| h.until_epoch).is_some_and(|u| u > until);
+    if later || hold_message(dir, now).is_some() {
+        return Ok(());
+    }
+    write_hold(
+        dir,
+        &Hold { reason: code.to_string(), at: Some(rfc3339_utc(now)), until: Some(rfc3339_utc(until)), until_epoch: Some(until), ..Hold::default() },
+    )
+}
+
+/// Write a plan limit's hold: until the reset, or [`MAX_RETRY_AFTER_SECS`] when the server gave none. It replaces a
+/// short hold the tool wrote, never a person's.
+fn write_plan_hold(dir: &Path, now: i64, limit: &PlanLimit) -> Result<(), String> {
+    if read_hold(dir).is_some_and(|h| !matches!(h.reason.as_str(), "http_429" | "usage_limit" | PLAN_LIMIT_REASON)) {
+        return Ok(());
+    }
+    let until = limit.reset_epoch.unwrap_or(now + MAX_RETRY_AFTER_SECS);
+    write_hold(
+        dir,
+        &Hold {
+            reason: PLAN_LIMIT_REASON.to_string(),
+            at: Some(rfc3339_utc(now)),
+            until: Some(rfc3339_utc(until)),
+            until_epoch: Some(until),
+            window: Some(limit.window.clone()),
+            reset_unknown: limit.reset_epoch.is_none(),
+        },
+    )
+}
+
+fn write_hold(dir: &Path, hold: &Hold) -> Result<(), String> {
+    let path = dir.join(HOLD_FILE);
+    let bytes = serde_json::to_vec_pretty(&hold).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &path)).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// How long a limit answer asks to wait: the `retry-after` header in seconds, else `retry_after` in the JSON body, held
+/// between one second and [`MAX_RETRY_AFTER_SECS`]; `missing` when the answer names no usable time.
+pub fn retry_after_secs(header: Option<&str>, body: &[u8], missing: i64) -> i64 {
+    let from_body = || {
+        let v: Value = serde_json::from_slice(body).ok()?;
+        v["retry_after"].as_f64().or_else(|| v["error"]["retry_after"].as_f64()).or_else(|| v["error"]["resets_in_seconds"].as_f64())
+    };
+    match header.and_then(|h| h.trim().parse::<f64>().ok()).or_else(from_body) {
+        Some(secs) if secs.is_finite() && secs > 0.0 => (secs.ceil().min(MAX_RETRY_AFTER_SECS as f64) as i64).max(1),
+        _ => missing,
+    }
+}
+
+/// The way back up after a rate limit. Holds no secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ramp {
+    /// Requests allowed at once now.
+    pub level: u32,
+    /// Successful requests at this level. `level` of them are one clean batch.
+    pub successes: u32,
+    /// What started or last lowered it: `http_429`, `usage_limit`.
+    pub code: String,
+    /// When (RFC 3339, UTC).
+    pub at: String,
+}
+
+impl Ramp {
+    /// The warning shown with generations and reports while the route is below its configured number.
+    pub fn message(&self) -> String {
+        format!(
+            "the ChatGPT-login route is climbing back after a rate limit ({}) at {}: {} request(s) at once now, doubling after each clean batch; `{END_RATE_LIMIT_COMMAND}` ends it now",
+            self.code, self.at, self.level
+        )
+    }
+}
+
+/// The hold-file reason of a plan usage limit (the plan's 5-hour or weekly window is used up).
+pub const PLAN_LIMIT_REASON: &str = "plan_limit";
+
+/// One usage window of the ChatGPT plan, as the backend reports it in the `x-codex-primary-*` and
+/// `x-codex-secondary-*` headers. Holds no secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanWindow {
+    pub used_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_minutes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_epoch: Option<i64>,
+}
+
+impl PlanWindow {
+    /// "5-hour window", "weekly window", or the length in minutes.
+    pub fn name(&self) -> String {
+        window_name(self.window_minutes)
+    }
+}
+
+fn window_name(minutes: Option<i64>) -> String {
+    match minutes {
+        Some(300) => "5-hour window".into(),
+        Some(10_080) => "weekly window".into(),
+        Some(m) if m > 0 && m % 1440 == 0 => format!("{}-day window", m / 1440),
+        Some(m) if m > 0 && m % 60 == 0 => format!("{}-hour window", m / 60),
+        Some(m) if m > 0 => format!("{m}-minute window"),
+        _ => "usage window".into(),
+    }
+}
+
+/// The plan's usage as the last answer reported it. Holds no secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<PlanWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<PlanWindow>,
+    pub seen_epoch: i64,
+}
+
+// `used_percent` is always finite (`plan_usage` drops anything else), so equality is reflexive.
+impl Eq for PlanWindow {}
+impl Eq for PlanUsage {}
+
+/// The plan usage in an answer's headers, if it carries any.
+pub fn plan_usage(header: &dyn Fn(&str) -> Option<String>, now: i64) -> Option<PlanUsage> {
+    let num = |name: &str| header(name).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
+    let window = |which: &str| {
+        let used = num(&format!("x-codex-{which}-used-percent"))?;
+        let minutes = num(&format!("x-codex-{which}-window-minutes")).map(|m| m as i64);
+        let reset = num(&format!("x-codex-{which}-reset-at"))
+            .map(|r| r as i64)
+            .or_else(|| num(&format!("x-codex-{which}-reset-after-seconds")).map(|s| now + s.ceil() as i64));
+        Some(PlanWindow { used_percent: used, window_minutes: minutes, reset_epoch: reset })
+    };
+    let (primary, secondary) = (window("primary"), window("secondary"));
+    (primary.is_some() || secondary.is_some()).then_some(PlanUsage { primary, secondary, seen_epoch: now })
+}
+
+/// A used-up plan window: which one, and when it resets if the answer says so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanLimit {
+    pub window: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_epoch: Option<i64>,
+    pub at_epoch: i64,
+}
+
+/// Whether an answer says the plan's usage limit is reached, rather than a short rate limit: an error of type
+/// `usage_limit_reached` (or a message about the usage limit), or a window the headers report as 100 percent used.
+/// The reset time comes from the body (`resets_at`, `resets_in_seconds`), else from the used-up window's header.
+pub fn plan_limit(body: &[u8], usage: Option<&PlanUsage>, now: i64) -> Option<PlanLimit> {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let e = if v["error"].is_object() { &v["error"] } else { &v };
+    let typed = e["type"].as_str().or_else(|| e["code"].as_str()).is_some_and(|t| t.contains("usage_limit"));
+    let worded = is_usage_limit(&String::from_utf8_lossy(body));
+    let full: Vec<&PlanWindow> =
+        usage.into_iter().flat_map(|u| [u.primary.as_ref(), u.secondary.as_ref()]).flatten().filter(|w| w.used_percent >= 100.0).collect();
+    if !typed && !worded && full.is_empty() {
+        return None;
+    }
+    let body_reset = e["resets_at"]
+        .as_f64()
+        .map(|r| r as i64)
+        .or_else(|| e["resets_in_seconds"].as_f64().filter(|s| *s > 0.0).map(|s| now + s.ceil() as i64))
+        .filter(|r| *r > now);
+    // the used-up window that resets last is the one that holds
+    let window = full.iter().max_by_key(|w| w.reset_epoch.unwrap_or(0)).copied();
+    let reset_epoch = body_reset.or_else(|| window.and_then(|w| w.reset_epoch)).filter(|r| *r > now);
+    Some(PlanLimit { window: window.map_or_else(|| window_name(None), PlanWindow::name), reset_epoch, at_epoch: now })
+}
+
+/// "2 h 10 min", "4 min", "30 s".
+fn span(secs: i64) -> String {
+    let secs = secs.max(0);
+    match (secs / 3600, (secs % 3600 + 59) / 60) {
+        (0, 0) => format!("{secs} s"),
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+impl PlanLimit {
+    /// The plain sentence for errors and status, e.g. "ChatGPT plan limit reached (5-hour window): resets at
+    /// 2026-12-10T16:42:00Z, in 2 h 10 min".
+    pub fn message(&self, now: i64) -> String {
+        let window = if self.window == "weekly window" {
+            "ChatGPT weekly limit reached".to_string()
+        } else {
+            format!("ChatGPT plan limit reached ({})", self.window)
+        };
+        match self.reset_epoch {
+            Some(r) if r > now => format!("{window}: resets at {} (UTC), in {}", rfc3339_utc(r), span(r - now)),
+            Some(_) => format!("{window}: the reset time the server gave has passed, so the next request tries again"),
+            None => format!("{window}: reset time not given by the server; the route tries again in {} minutes", MAX_RETRY_AFTER_SECS / 60),
+        }
+    }
+}
+
+/// The used percentage of both plan windows, for status, e.g. "5-hour window 87% used (resets in 1 h 5 min), weekly
+/// window 40% used".
+pub fn plan_usage_text(u: &PlanUsage, now: i64) -> String {
+    [u.primary.as_ref(), u.secondary.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|w| {
+            let reset = w.reset_epoch.filter(|r| *r > now).map(|r| format!(" (resets in {})", span(r - now))).unwrap_or_default();
+            format!("{} {:.0}% used{reset}", w.name(), w.used_percent)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// The sentence every revoked report starts with is built here, so status, doctor and generation agree.
 pub const RELOGIN_HINT: &str = "run `hoi4-imagegen login` to sign in again";
@@ -150,7 +432,8 @@ impl Fallback {
     /// holds: since 0.4.7 a sign-out lowers the learned limit ([`StepDown`]) instead.
     pub fn active(&self, now: i64) -> bool {
         // a trigger stamped more than one hold in the future (clock moved back a long way) is not trusted
-        self.reason != FALLBACK_SIGN_OUT && now < self.until_epoch && self.at_epoch <= now + FALLBACK_HOLD_SECS
+        // a six-hour rate-limit fall back recorded by 0.4.8 or older no longer holds either (D-229)
+        self.reason == FALLBACK_MODEL_ACCESS && now < self.until_epoch && self.at_epoch <= now + MODEL_ACCESS_HOLD_SECS
     }
 
     /// The warning shown with generations, errors, `doctor`, `login-status` and `hoi4.image_status`.
@@ -229,7 +512,16 @@ pub struct RouteState {
     /// The sign-in the tool started after the last revocation, until a sign-in clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<PendingSignIn>,
-    /// One request at a time after a rate limit or a model-access error, if recorded.
+    /// The way back up after a rate limit, while the route is below its configured number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ramp: Option<Ramp>,
+    /// The plan's usage window that is used up, until a request succeeds after its reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_limit: Option<PlanLimit>,
+    /// The plan's usage as the last answer reported it in its headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_usage: Option<PlanUsage>,
+    /// One request at a time after a model-access error, if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Fallback>,
     /// Reasoning efforts the backend refused recently, skipped until `until_epoch` so each image is one request.
@@ -288,12 +580,62 @@ impl RouteState {
         self.fallback.as_ref().filter(|f| f.active(now))
     }
 
-    /// Requests allowed at once: the number in use, held to the learned limit, or 1 while a fall back holds.
+    /// Requests allowed at once: the number in use, held to the learned limit and to the ramp after a rate limit, or 1
+    /// while a fall back holds.
     pub fn effective_concurrency(&self, configured: usize, now: i64) -> usize {
         if self.active_fallback(now).is_some() {
-            1
-        } else {
-            self.learned_limit().map_or(configured, |l| configured.min(l)).max(1)
+            return 1;
+        }
+        let limit = self.learned_limit().map_or(configured, |l| configured.min(l));
+        self.ramp.as_ref().map_or(limit, |r| limit.min(r.level as usize)).max(1)
+    }
+
+    /// Record a rate or usage limit that asks for `hold_secs`. The first one starts the ramp at one request; one during
+    /// the ramp drops it a step. Answers that arrive while a hold already runs only move the retry time.
+    pub fn record_limit(&mut self, now: i64, hold_secs: i64, code: &str) -> RateLimit {
+        let running = self.rate_limit.as_ref().filter(|r| r.retry_after_epoch > now).map(|r| r.retry_after_epoch);
+        if running.is_none() {
+            let level = self.ramp.as_ref().map_or(1, |r| (r.level / 2).max(1));
+            self.ramp = Some(Ramp { level, successes: 0, code: code.to_string(), at: rfc3339_utc(now) });
+        }
+        let failures = self.rate_limit.as_ref().map_or(0, |r| r.failures) + 1;
+        let limit = RateLimit { failures, retry_after_epoch: (now + hold_secs).max(running.unwrap_or(0)) };
+        self.rate_limit = Some(limit.clone());
+        limit
+    }
+
+    /// Record a used-up plan window: every caller holds until its reset (the next try in [`MAX_RETRY_AFTER_SECS`] when
+    /// the server named no reset), then the route goes straight back to its full number. There is no ramp: the plan
+    /// resets whole. A later reset moves the hold, an earlier one never shortens it.
+    pub fn record_plan_limit(&mut self, limit: &PlanLimit) -> RateLimit {
+        let now = limit.at_epoch;
+        let until = limit.reset_epoch.unwrap_or(now + MAX_RETRY_AFTER_SECS);
+        let running = self.rate_limit.as_ref().filter(|r| r.retry_after_epoch > now).map_or(0, |r| r.retry_after_epoch);
+        let failures = self.rate_limit.as_ref().map_or(0, |r| r.failures) + 1;
+        let out = RateLimit { failures, retry_after_epoch: until.max(running) };
+        self.rate_limit = Some(out.clone());
+        self.ramp = None;
+        self.plan_limit = Some(limit.clone());
+        out
+    }
+
+    /// Record a successful request. A clean batch (as many successes as the level) doubles the level, until it reaches
+    /// the configured number again. An answer that arrives during a hold was sent before the limit and counts for nothing.
+    pub fn record_success(&mut self, configured: usize, now: i64) {
+        if self.rate_limit.as_ref().is_some_and(|r| r.retry_after_epoch > now) {
+            return;
+        }
+        self.rate_limit = None;
+        self.plan_limit = None;
+        let full = self.learned_limit().map_or(configured, |l| configured.min(l));
+        let Some(r) = self.ramp.as_mut() else { return };
+        r.successes += 1;
+        if r.successes >= r.level {
+            r.level = r.level.saturating_mul(2);
+            r.successes = 0;
+        }
+        if r.level as usize >= full {
+            self.ramp = None;
         }
     }
 
@@ -350,11 +692,6 @@ impl RouteState {
         if let Some(s) = self.sign_in.as_mut().filter(|s| s.outcome.is_none()) {
             s.outcome = Some(outcome.to_string());
         }
-    }
-
-    /// Record a sign-out or rate limit: one request at a time from now for [`FALLBACK_HOLD_SECS`].
-    pub fn record_fallback(&mut self, now: i64, reason: &str, code: &str) {
-        self.record_fallback_for(now, reason, code, FALLBACK_HOLD_SECS);
     }
 
     /// Record a fall back that lasts `hold_secs`. A fall back already in force that lasts longer is kept, so a short
@@ -487,12 +824,6 @@ pub fn error_code(status: u16, body: &[u8]) -> String {
     }
 }
 
-/// The backoff after `failures` 429 answers in a row, in seconds.
-pub fn backoff_secs(failures: u32) -> i64 {
-    let shift = failures.saturating_sub(1).min(16);
-    (RATE_LIMIT_BACKOFF_BASE_SECS.saturating_mul(1_i64 << shift)).min(RATE_LIMIT_BACKOFF_MAX_SECS)
-}
-
 /// The route's state in the shape `doctor` and `hoi4.image_status` show. Reads recorded state only.
 pub fn report(state: &RouteState, setting: &ConcurrencySetting, now: i64) -> Value {
     let refused: Vec<Value> = state
@@ -547,6 +878,11 @@ pub fn report(state: &RouteState, setting: &ConcurrencySetting, now: i64) -> Val
     if let Some(f) = state.active_fallback(now) {
         reasons.push(f.message());
     }
+    if let Some(r) = &state.ramp {
+        reasons.push(r.message());
+    }
+    let plan_limit = state.plan_limit.as_ref().map(|l| l.message(now));
+    reasons.extend(plan_limit.clone());
     let sign_in = state.sign_in.as_ref().map(|s| {
         let (name, message) = match &s.outcome {
             None if now < s.expires_epoch => (
@@ -592,9 +928,24 @@ pub fn report(state: &RouteState, setting: &ConcurrencySetting, now: i64) -> Val
             "env": CONCURRENCY_ENV,
             "confirmed_env": CONCURRENCY_CONFIRMED_ENV,
             "reset": RESET_COMMAND,
+            "end_rate_limit": END_RATE_LIMIT_COMMAND,
             "min_gap_secs_per_slot": MIN_GAP_SECS,
         },
         "fallback": fallback,
+        "ramp": state.ramp.as_ref().map(|r| json!({"level": r.level, "successes": r.successes, "code": r.code, "at": r.at, "message": r.message()})),
+        "plan_limit": state.plan_limit.as_ref().map(|l| json!({
+            "window": l.window,
+            "resets_at": l.reset_epoch.map(rfc3339_utc),
+            "resets_in_secs": l.reset_epoch.map(|r| (r - now).max(0)),
+            "message": plan_limit,
+            "end": END_RATE_LIMIT_COMMAND,
+        })),
+        "plan_usage": state.plan_usage.as_ref().map(|u| json!({
+            "text": plan_usage_text(u, now),
+            "primary": u.primary,
+            "secondary": u.secondary,
+            "seen_at": rfc3339_utc(u.seen_epoch),
+        })),
         "model_access_unverified": model_access,
         "last_request_at": last.map(rfc3339_utc),
         "last_request_ago_secs": last.map(|t| (now - t).max(0)),
@@ -673,6 +1024,7 @@ impl Route {
     /// still listening.
     pub fn report(&self, setting: &ConcurrencySetting, now: i64) -> Value {
         let mut v = report(&self.state(), setting, now);
+        v["hold"] = json!(self.hold_message(now));
         if v["sign_in"]["state"] == json!("waiting_for_sign_in") {
             let alive = self.sign_in_owner_alive();
             v["sign_in"]["owner_alive"] = json!(alive);
@@ -683,6 +1035,11 @@ impl Route {
             }
         }
         v
+    }
+
+    /// Why no request may be sent now, or `None` (see [`hold_message`]).
+    pub fn hold_message(&self, now: i64) -> Option<String> {
+        self.dir.as_deref().and_then(|dir| hold_message(dir, now))
     }
 
     /// Hold the file lock that says a process waits for the automatic sign-in. Dropping the file releases it.
@@ -723,13 +1080,36 @@ impl Route {
         Ok(had)
     }
 
-    /// Forget a recorded revocation and any backoff. Called by a successful `login` and by `logout`. A fall back to one
-    /// request at a time after a rate limit is kept: it ends on its own [`FALLBACK_HOLD_SECS`] after the last one. The
-    /// learned limit after sign-outs is kept too, until [`Route::reset_concurrency`].
+    /// End the hold and the climb after a rate limit now (the user's choice, [`END_RATE_LIMIT_COMMAND`]): the retry
+    /// time, the ramp, a rate-limit fall back an older version recorded, and a hold file the tool wrote for a limit. A
+    /// hold file a person wrote, a recorded sign-out and the learned limit stay. True when something was ended.
+    pub fn end_rate_limit(&self) -> Result<bool, String> {
+        let dir = self.dir.as_deref().ok_or("no state folder for the ChatGPT-login route")?;
+        let mut had = false;
+        self.update(|st| {
+            had |= st.rate_limit.take().is_some();
+            had |= st.ramp.take().is_some();
+            had |= st.plan_limit.take().is_some();
+            if st.fallback.as_ref().is_some_and(|f| f.reason == FALLBACK_RATE_LIMIT) {
+                st.fallback = None;
+                had = true;
+            }
+        })?;
+        if read_hold(dir).is_some_and(|h| matches!(h.reason.as_str(), "http_429" | "usage_limit" | PLAN_LIMIT_REASON)) {
+            let path = dir.join(HOLD_FILE);
+            with_state_lock(dir, true, || fs::remove_file(&path).map_err(|e| format!("cannot remove {}: {e}", path.display())))?;
+            had = true;
+        }
+        Ok(had)
+    }
+
+    /// Forget a recorded revocation and any backoff. Called by a successful `login` and by `logout`. The learned limit
+    /// after sign-outs is kept, until [`Route::reset_concurrency`].
     pub fn clear(&self) -> Result<(), String> {
         self.update(|st| {
             st.revoked = None;
             st.rate_limit = None;
+            st.ramp = None;
             st.sign_in = None;
         })
     }
@@ -881,22 +1261,44 @@ impl RouteGuard {
         revoked
     }
 
-    /// Record a 429: one more failure in the shared backoff, and one request at a time. Returns the backoff.
-    pub fn record_rate_limited(&self, now_secs: i64) -> Result<RateLimit, ProviderError> {
-        let mut out = RateLimit { failures: 1, retry_after_epoch: now_secs + backoff_secs(1) };
-        self.update(|s| {
-            let failures = s.rate_limit.as_ref().map(|r| r.failures).unwrap_or(0) + 1;
-            out = RateLimit { failures, retry_after_epoch: now_secs + backoff_secs(failures) };
-            s.rate_limit = Some(out.clone());
-            s.record_fallback(now_secs, FALLBACK_RATE_LIMIT, "http_429");
-        })?;
-        Ok(out)
+    /// Record a 429 or the usage-limit message: the ramp, and the retry time in the hold file every process reads.
+    pub fn record_limit(&self, now_secs: i64, hold_secs: i64, code: &str) -> Result<RateLimit, ProviderError> {
+        let mut out = None;
+        self.update(|s| out = Some(s.record_limit(now_secs, hold_secs, code)))?;
+        let limit = out.ok_or_else(|| ProviderError::new(ErrorKind::Transport, RetryClass::Terminal, "the rate limit was not recorded"))?;
+        // under the state lock, so two callers never write the temporary file at once
+        with_state_lock(&self.dir, true, || write_limit_hold(&self.dir, now_secs, limit.retry_after_epoch, code))
+            .map_err(|e| ProviderError::new(ErrorKind::Transport, RetryClass::Terminal, e))?;
+        Ok(limit)
     }
 
-    /// Record the backend's usage-limit message: one request at a time.
-    pub fn record_usage_limit(&self, now_secs: i64) {
-        // the caller returns the usage-limit error either way
-        let _ = self.update(|s| s.record_fallback(now_secs, FALLBACK_RATE_LIMIT, "usage_limit"));
+    /// Record a used-up plan window and write its hold (see [`RouteState::record_plan_limit`]).
+    pub fn record_plan_limit(&self, limit: &PlanLimit) -> Result<RateLimit, ProviderError> {
+        let mut out = None;
+        self.update(|s| out = Some(s.record_plan_limit(limit)))?;
+        let rl = out.ok_or_else(|| ProviderError::new(ErrorKind::Transport, RetryClass::Terminal, "the plan limit was not recorded"))?;
+        with_state_lock(&self.dir, true, || write_plan_hold(&self.dir, limit.at_epoch, limit))
+            .map_err(|e| ProviderError::new(ErrorKind::Transport, RetryClass::Terminal, e))?;
+        Ok(rl)
+    }
+
+    /// Keep the plan usage an answer reported, so status can show it before the limit is reached.
+    pub fn record_plan_usage(&self, usage: PlanUsage) -> Result<(), ProviderError> {
+        self.update(|s| s.plan_usage = Some(usage))
+    }
+
+    /// Record a successful request on the way back up.
+    pub fn record_success(&self, now_secs: i64) -> Result<(), ProviderError> {
+        let state = self.state();
+        if state.rate_limit.is_none() && state.ramp.is_none() {
+            return Ok(());
+        }
+        self.update(|s| s.record_success(self.concurrency, now_secs))
+    }
+
+    /// Why a request is refused now, or `None` (see [`hold_message`]).
+    pub fn hold_message(&self, now_secs: i64) -> Option<String> {
+        hold_message(&self.dir, now_secs)
     }
 
     /// Record "Unable to verify model access" seen through this guard's slot (see [`RouteState::record_model_access`]).
@@ -957,7 +1359,7 @@ impl RouteGuard {
     }
 
     /// The earliest second the next request of this slot may be sent: [`MIN_GAP_SECS`] after the slot's own last
-    /// request, and after any shared backoff. While the route runs one request at a time (configured to 1, or a fall
+    /// request, and after the retry time in the hold file. While the route runs one request at a time (configured to 1, or a fall
     /// back), the gap counts from the last request of any slot, as before 0.3.3.
     pub fn next_allowed(&self, now_secs: i64) -> i64 {
         let st = self.state();
@@ -967,8 +1369,8 @@ impl RouteGuard {
             // a last-request time in the future (clock moved back) never holds a caller for more than one gap
             at = at.max((last + MIN_GAP_SECS).min(now_secs + MIN_GAP_SECS));
         }
-        if let Some(rl) = &st.rate_limit {
-            at = at.max(rl.retry_after_epoch.min(now_secs + RATE_LIMIT_BACKOFF_MAX_SECS));
+        if let Some(until) = read_hold(&self.dir).and_then(|h| h.until_epoch) {
+            at = at.max(until.min(now_secs + MAX_RETRY_AFTER_SECS));
         }
         if let Some(until) = st.slot_pause.get(&self.slot.to_string()) {
             // a pause stamped in the future (clock moved back) never holds a caller for more than one pause
@@ -1054,8 +1456,15 @@ mod tests {
     }
 
     #[test]
-    fn backoff_doubles_and_is_capped() {
-        assert_eq!([1, 2, 3, 4, 5, 6, 40].map(backoff_secs), [30, 60, 120, 240, 300, 300, 300]);
+    fn the_retry_time_comes_from_the_answer_and_stays_within_its_bounds() {
+        let at = |header: Option<&str>, body: &str| retry_after_secs(header, body.as_bytes(), DEFAULT_RETRY_AFTER_SECS);
+        assert_eq!(at(Some("30"), ""), 30);
+        assert_eq!(at(Some(" 2.2 "), ""), 3);
+        assert_eq!(at(None, r#"{"retry_after":45}"#), 45);
+        assert_eq!(at(None, r#"{"error":{"resets_in_seconds":90}}"#), 90);
+        assert_eq!(at(None, "slow down"), 60, "no time named");
+        assert_eq!((at(Some("-5"), ""), at(Some("0"), ""), at(Some("soon"), ""), at(Some("NaN"), "")), (60, 60, 60, 60));
+        assert_eq!((at(Some("86400"), ""), at(Some("1e300"), ""), at(None, r#"{"retry_after":999999}"#)), (300, 300, 300));
     }
 
     #[test]
@@ -1087,7 +1496,7 @@ mod tests {
     fn the_environment_variable_wins_over_the_config_and_the_least_is_one() {
         let env = |v: &str| MapEnv::from_pairs(&[(CONCURRENCY_ENV, v)]);
         assert_eq!(configured_concurrency(&MapEnv::from_pairs(&[]), None), DEFAULT_CONCURRENCY);
-        assert_eq!(DEFAULT_CONCURRENCY, 10);
+        assert_eq!(DEFAULT_CONCURRENCY, 11);
         assert_eq!(configured_concurrency(&env("1"), None), 1);
         assert_eq!(configured_concurrency(&env("4"), None), 4);
         assert_eq!(configured_concurrency(&env(" 6 "), None), 6);
@@ -1197,22 +1606,22 @@ mod tests {
     }
 
     #[test]
-    fn the_default_is_ten_and_more_than_ten_needs_the_users_confirmation() {
+    fn the_default_is_eleven_and_more_than_eleven_needs_the_users_confirmation() {
         let none = concurrency_setting(&env(&[]), None, None);
-        assert_eq!((none.requested, none.in_use, none.source, none.confirmed), (10, 10, "default", false));
+        assert_eq!((none.requested, none.in_use, none.source, none.confirmed), (11, 11, "default", false));
         assert_eq!(none.unconfirmed_note(), None);
-        // a number up to ten is used as it is
+        // a number up to eleven is used as it is
         assert_eq!(concurrency_setting(&env(&[]), Some(4), None).in_use, 4);
-        assert_eq!(concurrency_setting(&env(&[]), Some(10), None).in_use, 10);
-        // above ten, without a confirmation: ten, with the reason
+        assert_eq!(concurrency_setting(&env(&[]), Some(11), None).in_use, 11);
+        // above eleven, without a confirmation: eleven, with the reason
         let asked = concurrency_setting(&env(&[]), Some(20), None);
-        assert_eq!((asked.requested, asked.in_use, asked.confirmed), (20, 10, false));
+        assert_eq!((asked.requested, asked.in_use, asked.confirmed), (20, 11, false));
         let note = asked.unconfirmed_note().unwrap();
         assert!(
             note.contains("20 requests at once") && note.contains("concurrency_confirmed = true") && note.contains(CONCURRENCY_CONFIRMED_ENV),
             "{note}"
         );
-        assert_eq!(concurrency_setting(&env(&[]), Some(20), Some(false)).in_use, 10);
+        assert_eq!(concurrency_setting(&env(&[]), Some(20), Some(false)).in_use, 11);
         // confirmed in the config, or in the environment, a larger number is used (there is no ceiling)
         assert_eq!(concurrency_setting(&env(&[]), Some(20), Some(true)).in_use, 20);
         assert_eq!(concurrency_setting(&env(&[(CONCURRENCY_ENV, "40"), (CONCURRENCY_CONFIRMED_ENV, "1")]), Some(2), None).in_use, 40);
@@ -1227,7 +1636,7 @@ mod tests {
         assert_eq!((from_env.in_use, from_env.source), (3, "environment"));
         assert_eq!(concurrency_setting(&env(&[(CONCURRENCY_ENV, "many")]), Some(8), None).in_use, 8);
         assert_eq!(concurrency_setting(&env(&[(CONCURRENCY_ENV, "0")]), None, None).in_use, 1);
-        assert_eq!(configured_concurrency(&env(&[]), Some(30)), 10, "a caller with no project config cannot confirm");
+        assert_eq!(configured_concurrency(&env(&[]), Some(30)), 11, "a caller with no project config cannot confirm");
     }
 
     #[test]
@@ -1266,7 +1675,7 @@ mod tests {
         // the report says what is in use and why, and how to reset
         let setting = concurrency_setting(&env(&[]), None, None);
         let r = report(&route.state(), &setting, t0 + 101 * 86_400);
-        assert_eq!((r["concurrency"]["effective"].as_u64(), r["concurrency"]["configured"].as_u64()), (Some(1), Some(10)));
+        assert_eq!((r["concurrency"]["effective"].as_u64(), r["concurrency"]["configured"].as_u64()), (Some(1), Some(11)));
         assert_eq!((r["concurrency"]["learned_limit"].as_u64(), r["concurrency"]["sign_outs_seen"].as_u64()), (Some(1), Some(14)));
         let why = r["concurrency"]["reason"].as_str().unwrap();
         assert!(why.contains("learned limit is 1") && why.contains("14 sign-outs") && why.contains(RESET_COMMAND), "{why}");
@@ -1276,7 +1685,7 @@ mod tests {
         assert!(!route.reset_concurrency().unwrap(), "nothing left to reset");
         assert!(report(&route.state(), &setting, t0)["concurrency"]["reason"].is_null());
         let raised = concurrency_setting(&env(&[]), Some(14), None);
-        assert_eq!(route_at(&d, raised.in_use, t0).effective_concurrency(), 10, "fourteen unconfirmed is ten");
+        assert_eq!(route_at(&d, raised.in_use, t0).effective_concurrency(), 11, "fourteen unconfirmed is eleven");
         let confirmed = concurrency_setting(&env(&[]), Some(14), Some(true));
         assert_eq!(route_at(&d, confirmed.in_use, t0).effective_concurrency(), 14, "confirmed, the raise takes effect");
         // and a sign-out from the raised number gives 13
@@ -1302,13 +1711,13 @@ mod tests {
         g.record_revoked(t0 + 120, 401, b"", "generation");
         route.clear().unwrap();
         assert_eq!(route_at(&d, setting.in_use, t0 + 180).effective_concurrency(), 14);
-        // the same number without the confirmation is ten, and a sign-out then gives nine
+        // the same number without the confirmation is eleven, and a sign-out then gives ten
         let unconfirmed = concurrency_setting(&env(&[]), Some(16), None);
-        assert_eq!(unconfirmed.in_use, 10);
+        assert_eq!(unconfirmed.in_use, 11);
         let d = work_dir();
         let route = route_at(&d, unconfirmed.in_use, t0);
         route.acquire(&CancelToken::new(), &CountingSleeper::default()).unwrap().record_revoked(t0, 401, b"", "generation");
-        assert_eq!(route.effective_concurrency(), 9);
+        assert_eq!(route.effective_concurrency(), 10);
     }
 
     /// A state file as 0.4.6 wrote it after a sign-out, and one that was cleared by hand.
@@ -1354,14 +1763,14 @@ mod tests {
     }
 
     #[test]
-    fn a_sign_out_fall_back_written_by_an_older_version_is_ignored() {
+    fn the_long_fall_backs_written_by_older_versions_are_ignored() {
         let d = work_dir();
         let route = route_at(&d, 10, 1000);
-        route.update(|s| s.record_fallback(1000 - 60, FALLBACK_SIGN_OUT, "token_revoked")).unwrap();
+        route.update(|s| s.record_fallback_for(1000 - 60, FALLBACK_SIGN_OUT, "token_revoked", 21_600)).unwrap();
         assert!(route.state().fallback.is_some());
         assert_eq!(route.effective_concurrency(), 10, "0.4.7 does not hold the route at one request after a sign-out");
-        route.update(|s| s.record_fallback(1000 - 60, FALLBACK_RATE_LIMIT, "http_429")).unwrap();
-        assert_eq!(route.effective_concurrency(), 1, "a rate limit still does");
+        route.update(|s| s.record_fallback_for(1000 - 60, FALLBACK_RATE_LIMIT, "http_429", 21_600)).unwrap();
+        assert_eq!(route.effective_concurrency(), 10, "the six hours after a rate limit are gone too (D-229)");
     }
 
     #[test]
@@ -1496,8 +1905,8 @@ mod tests {
         assert_eq!(a.next_allowed(1000), 1015, "and slot 0 not by slot 1's");
         assert_eq!(route.state().last_request_epoch, Some(1000), "the machine-wide stamp is the latest");
 
-        a.update(|s| s.rate_limit = Some(RateLimit { failures: 2, retry_after_epoch: 1060 })).unwrap();
-        assert_eq!((a.next_allowed(1000), b.next_allowed(1000)), (1060, 1060), "the shared backoff holds every slot");
+        a.record_limit(1000, 60, "http_429").unwrap();
+        assert_eq!((a.next_allowed(1000), b.next_allowed(1000)), (1060, 1060), "the retry time holds every slot");
         a.update(|s| {
             s.slot_last_request.insert("0".into(), 1_000_000);
         })
@@ -1542,7 +1951,7 @@ mod tests {
                         }
                         if t == 5 && i == 12 {
                             let g = route.acquire(&CancelToken::new(), &imagegen_providers::types::RealSleeper).unwrap();
-                            g.record_rate_limited(1000).unwrap();
+                            g.record_limit(1000, 60, "http_429").unwrap();
                         }
                     }
                 })
@@ -1555,7 +1964,7 @@ mod tests {
         assert_eq!(st.refused_efforts.len(), threads * each, "no write was lost");
         assert!(st.revoked.is_some(), "the revocation survived");
         assert_eq!(st.rate_limit.as_ref().map(|r| r.failures), Some(1), "the backoff survived");
-        assert!(st.fallback.is_some(), "the fall back survived");
+        assert_eq!(st.ramp.as_ref().map(|r| r.level), Some(1), "the ramp survived");
         assert!(!d.path().join("route-state.json.tmp").exists());
     }
 
@@ -1566,18 +1975,18 @@ mod tests {
         let first = route.acquire(&CancelToken::new(), &CountingSleeper::default()).unwrap();
         let mut second = route.acquire(&CancelToken::new(), &CountingSleeper::default()).unwrap();
         assert_eq!(second.slot(), 1);
-        let rl = second.record_rate_limited(1000).unwrap();
+        let rl = second.record_limit(1000, 30, "http_429").unwrap();
         assert_eq!((rl.failures, rl.retry_after_epoch), (1, 1030));
 
-        // another process with its own handle sees the fall back
+        // another process with its own handle sees the ramp and waits out the same retry time
         let other = route_at(&d, 3, 1000);
         assert_eq!(other.effective_concurrency(), 1);
-        let st = other.state();
-        let f = st.active_fallback(1000).unwrap();
-        assert_eq!((f.reason.as_str(), f.code.as_str(), f.at.as_str()), ("rate_limit", "http_429", "1970-01-01T00:16:40Z"));
+        assert_eq!(first.next_allowed(1000), 1030);
+        assert_eq!(read_hold(d.path()).and_then(|h| h.until_epoch), Some(1030));
+        assert_eq!(first.hold_message(1000), None, "a short hold is waited out, not refused");
         assert_eq!(
-            f.message(),
-            "the ChatGPT-login route dropped to one request at a time on this machine after a rate limit (http_429) at 1970-01-01T00:16:40Z; it goes back to several at a time after 1970-01-01T06:16:40Z if no new sign-out or rate limit arrives"
+            other.state().ramp.unwrap().message(),
+            "the ChatGPT-login route is climbing back after a rate limit (http_429) at 1970-01-01T00:16:40Z: 1 request(s) at once now, doubling after each clean batch; `hoi4-imagegen end-rate-limit` ends it now"
         );
         // slot 0 is busy, so a new caller waits rather than taking slot 2
         let e = other.acquire_within(&CancelToken::new(), &CountingSleeper::default(), Duration::from_secs(1)).unwrap_err();
@@ -1589,8 +1998,10 @@ mod tests {
         drop(first);
         second.narrow_within(&CancelToken::new(), &CountingSleeper::default(), Duration::from_secs(1)).unwrap();
         assert_eq!(second.slot(), 0);
-        let third = route_at(&d, 3, 1000 + FALLBACK_HOLD_SECS).acquire(&CancelToken::new(), &CountingSleeper::default()).unwrap();
-        assert_eq!(third.slot(), 1, "after the hold, slot 1 is free: the narrow released it");
+        // one clean request after the hold: two at once, so slot 1 is free again
+        second.record_success(1030).unwrap();
+        let third = route_at(&d, 3, 1030).acquire(&CancelToken::new(), &CountingSleeper::default()).unwrap();
+        assert_eq!(third.slot(), 1);
     }
 
     #[test]
@@ -1609,22 +2020,55 @@ mod tests {
     }
 
     #[test]
-    fn the_fall_back_clears_after_the_hold_and_a_new_trigger_extends_it() {
+    fn end_rate_limit_ends_the_hold_and_the_climb_but_keeps_a_sign_out_and_a_persons_hold() {
         let d = work_dir();
-        let t0 = 10_000;
-        route_at(&d, 3, t0).acquire(&CancelToken::new(), &CountingSleeper::default()).unwrap().record_rate_limited(t0).unwrap();
-        assert_eq!(route_at(&d, 3, t0 + FALLBACK_HOLD_SECS - 1).effective_concurrency(), 1);
-        assert_eq!(route_at(&d, 3, t0 + FALLBACK_HOLD_SECS).effective_concurrency(), 3, "back to three after six hours");
-        // a usage-limit message five hours in restarts the hold
-        let later = t0 + 5 * 3600;
-        route_at(&d, 3, later).acquire(&CancelToken::new(), &CountingSleeper::default()).unwrap().record_usage_limit(later);
-        assert_eq!(route_at(&d, 3, t0 + FALLBACK_HOLD_SECS).effective_concurrency(), 1);
-        assert_eq!(route_at(&d, 3, later + FALLBACK_HOLD_SECS).effective_concurrency(), 3);
-        assert_eq!(route_at(&d, 3, later).state().fallback.unwrap().code, "usage_limit");
-        // a trigger stamped far in the future (clock moved back a long way) is not trusted
-        route_at(&d, 3, 0).update(|s| s.record_fallback(1_000_000_000, FALLBACK_RATE_LIMIT, "http_429")).unwrap();
-        assert_eq!(route_at(&d, 3, 100).effective_concurrency(), 3);
-        assert_eq!(route_at(&d, 3, 1_000_000_000).effective_concurrency(), 1);
+        let route = route_at(&d, 11, 1000);
+        let g = route.acquire(&CancelToken::new(), &CountingSleeper::default()).unwrap();
+        g.record_revoked(900, 401, b"", "generation");
+        g.record_limit(1000, 120, "http_429").unwrap();
+        drop(g);
+        // a six-hour fall back as 0.4.8 wrote it is ended too
+        route.update(|s| s.record_fallback_for(1000, FALLBACK_RATE_LIMIT, "http_429", 21_600)).unwrap();
+        assert_eq!(route.effective_concurrency(), 1);
+        let reason = report(&route.state(), &concurrency_setting(&env(&[]), None, None), 1000)["concurrency"]["reason"].as_str().unwrap().to_string();
+        assert!(reason.contains(END_RATE_LIMIT_COMMAND), "status names the command: {reason}");
+        assert!(route.end_rate_limit().unwrap());
+        let st = route.state();
+        assert!(st.rate_limit.is_none() && st.ramp.is_none() && st.fallback.is_none());
+        assert!(!d.path().join(HOLD_FILE).exists(), "the tool's own hold file is removed");
+        assert!(st.revoked.is_some() && st.step_down.is_some(), "a sign-out keeps its own protection");
+        assert_eq!(route.effective_concurrency(), 10, "the configured eleven, less one for the sign-out");
+        assert!(!route.end_rate_limit().unwrap(), "nothing left to end");
+        // a hold a person wrote stays
+        std::fs::write(d.path().join(HOLD_FILE), r#"{"reason":"checking the route"}"#).unwrap();
+        assert!(!route.end_rate_limit().unwrap());
+        assert!(d.path().join(HOLD_FILE).exists());
+    }
+
+    #[test]
+    fn after_the_hold_the_route_climbs_back_in_steps_and_a_new_limit_drops_one_step() {
+        let mut st = RouteState::default();
+        st.record_limit(1000, 30, "http_429");
+        assert_eq!(st.effective_concurrency(11, 1000), 1);
+        // an answer that arrives during the hold does not climb, and a second limit then only moves the retry time
+        st.record_success(11, 1010);
+        assert_eq!(st.record_limit(1010, 40, "http_429").retry_after_epoch, 1050);
+        assert_eq!(st.effective_concurrency(11, 1010), 1);
+        // clean batches of 1, 2 and 4 requests: 2, 4, then 8 at once
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            st.record_success(11, 2000);
+            seen.push(st.effective_concurrency(11, 2000));
+        }
+        assert_eq!(seen, [2, 2, 4, 4, 4, 4, 8]);
+        // a new limit during the ramp drops one step and holds for its own time only
+        assert_eq!(st.record_limit(3000, 45, "usage_limit").retry_after_epoch, 3045);
+        assert_eq!(st.effective_concurrency(11, 3000), 4);
+        // batches of 4 and 8 finish the climb, and the record goes away
+        for _ in 0..12 {
+            st.record_success(11, 4000);
+        }
+        assert_eq!((st.effective_concurrency(11, 4000), st.ramp.is_none(), st.rate_limit.is_none()), (11, true, true));
     }
 
     #[test]
@@ -1636,18 +2080,17 @@ mod tests {
         assert_eq!((c["configured"].as_u64(), c["effective"].as_u64(), c["learned_limit"].as_u64()), (Some(3), Some(3), None));
         assert_eq!(
             (c["default"].as_u64(), c["needs_confirmation_above"].as_u64(), c["min_gap_secs_per_slot"].as_u64()),
-            (Some(10), Some(10), Some(20))
+            (Some(11), Some(11), Some(20))
         );
         assert!(c["reason"].is_null() && r["fallback"].is_null());
-        // a rate limit drops the route to one at a time
-        st.record_fallback(1000, FALLBACK_RATE_LIMIT, "http_429");
+        // a rate limit drops the route to one at a time, with the retry time and the ramp
+        st.record_limit(1000, 30, "http_429");
         st.slot_last_request.insert("2".into(), 990);
         let r = report(&st, &three, 1000);
         assert_eq!(r["concurrency"]["effective"], 1);
-        assert_eq!(r["fallback"]["reason"], "rate_limit");
-        assert_eq!(r["fallback"]["remaining_secs"], FALLBACK_HOLD_SECS);
-        assert!(r["fallback"]["message"].as_str().unwrap().starts_with("the ChatGPT-login route dropped to one request at a time"));
-        assert!(r["concurrency"]["reason"].as_str().unwrap().contains("dropped to one request at a time"));
+        assert_eq!((r["rate_limit"]["wait_secs"].as_i64(), r["ramp"]["level"].as_u64()), (Some(30), Some(1)));
+        assert!(r["fallback"].is_null());
+        assert!(r["concurrency"]["reason"].as_str().unwrap().contains("climbing back after a rate limit"));
         assert_eq!(r["last_request_ago_secs"], 10);
         // more was asked for than is used: the report says why
         let asked = ConcurrencySetting { requested: 20, source: "environment", confirmed: false, in_use: 10 };
@@ -1691,10 +2134,10 @@ mod tests {
         assert_eq!(st.model_access.as_ref().map(|m| (m.count, m.previous_epoch)), Some((2, Some(10_000))));
         // a long fall back already in force is not shortened
         let mut long = RouteState::default();
-        long.record_fallback(10_000, FALLBACK_RATE_LIMIT, "http_429");
+        long.record_fallback_for(10_000, FALLBACK_MODEL_ACCESS, FALLBACK_MODEL_ACCESS, 21_600);
         long.record_model_access(0, 10_010);
         assert!(long.record_model_access(0, 10_020).fallback);
-        assert_eq!(long.fallback.unwrap().reason, FALLBACK_RATE_LIMIT);
+        assert_eq!(long.fallback.unwrap().until_epoch, 31_600);
         // and a state file from 0.3.3 without these fields still reads
         let old: RouteState = serde_json::from_str(r#"{"version":2,"slot_last_request":{"0":5}}"#).unwrap();
         assert!(old.model_access.is_none() && old.slot_pause.is_empty());

@@ -125,21 +125,21 @@ fn the_login_tool_reports_an_existing_sign_in_and_is_refused_hosted() {
 }
 
 /// D-141: `[providers.chatgpt_login] concurrency` reaches the provider and `hoi4.image_status`, the environment variable
-/// wins over it, a number above 10 needs the user's confirmation, the default is 10, and the route block shows a fall
-/// back to one at a time after a rate limit. No request is made.
+/// wins over it, a number above 11 needs the user's confirmation, the default is 11, and the route block shows the
+/// hold and the ramp after a rate limit. No request is made.
 #[test]
 fn the_configured_concurrency_and_a_fall_back_show_in_the_status_route_block() {
     let (_d, e) = open("", RunMode::LocalStdio, false, &[]);
     let r = &e.status()["chatgpt_login"]["route"];
-    assert_eq!((r["concurrency"]["configured"].as_u64(), r["concurrency"]["effective"].as_u64()), (Some(10), Some(10)), "the default is ten: {r}");
+    assert_eq!((r["concurrency"]["configured"].as_u64(), r["concurrency"]["effective"].as_u64()), (Some(11), Some(11)), "the default is eleven: {r}");
     assert!(r["fallback"].is_null() && r["concurrency"]["reason"].is_null());
 
     let (d, e) = open("[providers.chatgpt_login]\nconcurrency = 2\n", RunMode::LocalStdio, false, &[]);
     assert_eq!(e.status()["chatgpt_login"]["route"]["concurrency"]["configured"], 2);
-    // the variable wins; above ten without a confirmation the route uses ten and says why
+    // the variable wins; above eleven without a confirmation the route uses eleven and says why
     let (_d2, e2) = open("[providers.chatgpt_login]\nconcurrency = 2\n", RunMode::LocalStdio, false, &[("HOI4_IMAGEGEN_CHATGPT_CONCURRENCY", "20")]);
     let c2 = e2.status()["chatgpt_login"]["route"]["concurrency"].clone();
-    assert_eq!((c2["configured"].as_u64(), c2["effective"].as_u64(), c2["confirmed"].as_bool()), (Some(20), Some(10), Some(false)), "{c2}");
+    assert_eq!((c2["configured"].as_u64(), c2["effective"].as_u64(), c2["confirmed"].as_bool()), (Some(20), Some(11), Some(false)), "{c2}");
     assert!(c2["reason"].as_str().unwrap().contains("concurrency_confirmed = true"), "{c2}");
     // confirmed in the environment, or beside the number in the config: the number is used
     let (_d3, e3) = open(
@@ -153,21 +153,23 @@ fn the_configured_concurrency_and_a_fall_back_show_in_the_status_route_block() {
     let (_d4, e4) = open("[providers.chatgpt_login]\nconcurrency = 30\nconcurrency_confirmed = true\n", RunMode::LocalStdio, false, &[]);
     assert_eq!(e4.status()["chatgpt_login"]["route"]["concurrency"]["effective"], 30);
     let (_d5, e5) = open("[providers.chatgpt_login]\nconcurrency = 30\n", RunMode::LocalStdio, false, &[]);
-    assert_eq!(e5.status()["chatgpt_login"]["route"]["concurrency"]["effective"], 10, "no confirmation, so ten");
+    assert_eq!(e5.status()["chatgpt_login"]["route"]["concurrency"]["effective"], 11, "no confirmation, so eleven");
     let (_d6, e6) = open("[providers.chatgpt_login]\nconcurrency = 2\n", RunMode::LocalStdio, false, &[("HOI4_IMAGEGEN_CHATGPT_CONCURRENCY", "10")]);
     let c6 = &e6.status()["chatgpt_login"]["route"]["concurrency"];
     assert_eq!((c6["configured"].as_u64(), c6["effective"].as_u64()), (Some(10), Some(10)), "ten is kept as ten");
 
     // SYNTHETIC state: a 429 recorded on this machine a minute ago
     let route = provider_chatgpt_login::route::Route::new(CredentialStore::at(d.path().join("chatgpt-auth.json")).state_dir());
-    route.update(|s| s.record_fallback(1_793_404_800 - 60, "rate_limit", "http_429")).unwrap();
+    route
+        .update(|s| {
+            s.record_limit(1_793_404_800 - 10, 60, "http_429");
+        })
+        .unwrap();
     let r = &e.status()["chatgpt_login"]["route"];
     assert_eq!(r["concurrency"]["effective"], 1);
-    assert_eq!(r["fallback"]["code"], "http_429");
-    assert!(r["fallback"]["message"]
-        .as_str()
-        .unwrap()
-        .starts_with("the ChatGPT-login route dropped to one request at a time on this machine after a rate limit"));
+    assert_eq!((r["ramp"]["code"].as_str(), r["ramp"]["level"].as_u64()), (Some("http_429"), Some(1)));
+    assert_eq!(r["rate_limit"]["wait_secs"], 50);
+    assert!(r["ramp"]["message"].as_str().unwrap().starts_with("the ChatGPT-login route is climbing back after a rate limit"));
 
     // hosted mode has no route block
     let (_d, e) = open("", RunMode::Hosted, false, &[]);

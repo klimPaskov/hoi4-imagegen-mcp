@@ -118,20 +118,18 @@ fn a_backend_failure_injected_mid_stream_is_surfaced() {
     let (d, f, p) = replay(200, body, None);
     let e = p.generate(&request(), &CallContext::new()).unwrap_err();
     assert!(e.message.contains("usage limit"), "{}", e.message);
-    // the usage limit is a rate limit: nothing is made, and the route drops to one request at a time
+    // the plan's usage limit: nothing is made, and the message says honestly that the server named no reset
     assert_eq!((e.kind, e.retry), (ErrorKind::RateLimited, RetryClass::RequiresAuthorization));
-    assert!(
-        e.message.ends_with("; warning: the ChatGPT-login route dropped to one request at a time on this machine after a rate limit (usage_limit) at 2026-11-01T19:32:14Z; it goes back to several at a time after 2026-11-02T01:32:14Z if no new sign-out or rate limit arrives"),
-        "{}",
-        e.message
-    );
-    let fallback = provider_chatgpt_login::route::Route::new(Some(d.path().to_path_buf())).state().fallback.unwrap();
-    assert_eq!((fallback.reason.as_str(), fallback.code.as_str()), ("rate_limit", "usage_limit"));
+    assert!(e.message.starts_with("ChatGPT plan limit reached (usage window): reset time not given by the server"), "{}", e.message);
+    let state = provider_chatgpt_login::route::Route::new(Some(d.path().to_path_buf())).state();
+    assert!(state.fallback.is_none() && state.ramp.is_none(), "a plan limit has no ramp");
+    assert_eq!(state.plan_limit.map(|l| l.reset_epoch), Some(None));
+    assert_eq!(state.rate_limit.map(|r| r.retry_after_epoch), Some(1_793_561_534 + 300), "no time named: the next try in five minutes");
 
-    // the next image, the unchanged recording, is made in one slot and says so
+    // the next image, the unchanged recording, waits out the hold and is made with no warning
     f.clear_route(Method::Post, BACKEND_PATH).respond(Method::Post, BACKEND_PATH, 200, &[("content-type", "text/event-stream")], RECORDED);
     let out = p.generate(&request(), &no_sleep()).unwrap();
-    assert!(out.notes.iter().any(|n| n.starts_with("warning: the ChatGPT-login route dropped to one request at a time")), "{:?}", out.notes);
+    assert!(!out.notes.iter().any(|n| n.starts_with("warning:")), "{:?}", out.notes);
 }
 
 #[test]
@@ -142,7 +140,7 @@ fn rejected_tokens_and_rate_limits_are_reported_plainly() {
     assert!(!e.message.contains("warning"), "a sign-out no longer drops the route to one request at a time: {}", e.message);
     let state = provider_chatgpt_login::route::Route::new(Some(d.path().to_path_buf())).state();
     assert!(state.fallback.is_none() && state.revoked.is_some());
-    assert_eq!(state.step_down.map(|d| (d.sign_outs, d.limit)), Some((1, 9)), "the sign-out lowered the learned limit from 10 to 9");
+    assert_eq!(state.step_down.map(|d| (d.sign_outs, d.limit)), Some((1, 10)), "the sign-out lowered the learned limit from 11 to 10");
     let (_d, _f, p) = replay(429, "{\"detail\":\"rate limited\"}".into(), None);
     // the route backs off between tries; this sleeper only records, so the test does not really wait
     struct NoSleep;
@@ -152,15 +150,11 @@ fn rejected_tokens_and_rate_limits_are_reported_plainly() {
     let ctx = CallContext { sleeper: Arc::new(NoSleep), ..CallContext::new() };
     let e = p.generate(&request(), &ctx).unwrap_err();
     assert_eq!(e.kind, ErrorKind::RateLimited);
-    assert!(
-        e.message.contains("warning: the ChatGPT-login route dropped to one request at a time on this machine after a rate limit (http_429)"),
-        "{}",
-        e.message
-    );
+    assert!(e.message.contains("warning: the ChatGPT-login route is climbing back after a rate limit (http_429)"), "{}", e.message);
 }
 
 /// RECORDED-REAL REPLAY with an injected 429 first: two providers (two processes in real life) share the route. After
-/// the 429 the route runs one request at a time for every caller, and the recorded image says so.
+/// the 429 the route holds and runs one request at a time for every caller, and the recorded image says so.
 #[test]
 fn after_an_injected_429_the_recorded_answer_comes_back_in_one_slot_with_the_warning() {
     let (d, f, p) = replay(429, "{\"detail\":\"rate limited\"}".into(), None);
@@ -168,13 +162,13 @@ fn after_an_injected_429_the_recorded_answer_comes_back_in_one_slot_with_the_war
     let out = p.generate(&request(), &no_sleep()).expect("the recorded answer after one 429");
     assert_eq!(&out.image[..8], b"\x89PNG\r\n\x1a\n");
     assert!(
-        out.notes.iter().any(|n| n.starts_with("warning: the ChatGPT-login route dropped to one request at a time") && n.contains("(http_429)")),
+        out.notes.iter().any(|n| n.starts_with("warning: the ChatGPT-login route is climbing back") && n.contains("(http_429)")),
         "{:?}",
         out.notes
     );
     let route = provider_chatgpt_login::route::Route::new(Some(d.path().to_path_buf())).with_clock(Arc::new(FixedClock(1_793_561_534)));
     assert_eq!(route.effective_concurrency(), 1, "every new caller on the machine gets one slot");
-    assert_eq!(route.concurrency(), 10, "the configured number is unchanged");
+    assert_eq!(route.concurrency(), 11, "the configured number is unchanged");
 }
 
 #[test]
@@ -413,7 +407,7 @@ fn one_model_access_answer_pauses_only_that_slot_and_is_retryable() {
     assert_eq!((m.count, m.last_epoch, m.previous_epoch), (1, T0, None));
     assert_eq!(state.slot_pause.get("0"), Some(&(T0 + 60)));
     assert_eq!(state.fallback, None);
-    assert_eq!(route_at(d.path(), T0).effective_concurrency(), 10, "the other slots keep running");
+    assert_eq!(route_at(d.path(), T0).effective_concurrency(), 11, "the other slots keep running");
 
     // slot 0 waits 60 s, slot 1 is not held back
     let r = route_at(d.path(), T0);
@@ -481,7 +475,7 @@ fn a_second_model_access_answer_within_fifteen_minutes_drops_the_route_to_one_at
 
     // it ends an hour after the last occurrence
     assert_eq!(route_at(d.path(), t1 + 3599).effective_concurrency(), 1);
-    assert_eq!(route_at(d.path(), t1 + 3600).effective_concurrency(), 10, "back to the configured number after an hour");
+    assert_eq!(route_at(d.path(), t1 + 3600).effective_concurrency(), 11, "back to the configured number after an hour");
 }
 
 #[test]
@@ -495,7 +489,7 @@ fn two_model_access_answers_twenty_minutes_apart_do_not_drop_the_route() {
     let state = route_at(d.path(), t1).state();
     assert_eq!(state.model_access.as_ref().map(|m| m.count), Some(2), "both are counted");
     assert_eq!(state.fallback, None);
-    assert_eq!(route_at(d.path(), t1).effective_concurrency(), 10);
+    assert_eq!(route_at(d.path(), t1).effective_concurrency(), 11);
     // the window is measured from the last occurrence: a third one 10 minutes after the second does trigger it
     let (_f, p) = provider_at(d.path(), t1 + 600, 200, injected_model_access_error());
     assert!(p.generate(&request(), &no_sleep()).unwrap_err().message.contains("warning:"));

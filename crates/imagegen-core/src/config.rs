@@ -93,7 +93,7 @@ pub struct ProviderConfig {
     pub workflow: Option<String>,
     /// Environment variable holding the key, when it is not the provider's usual one.
     pub api_key_env: Option<String>,
-    /// `chatgpt_login` only: requests at once on the machine, at least 1 (default 10, no upper limit). A number above 10
+    /// `chatgpt_login` only: requests at once on the machine, at least 1 (default 11, no upper limit). A number above 11
     /// takes effect only with `concurrency_confirmed = true`. The environment variable
     /// `HOI4_IMAGEGEN_CHATGPT_CONCURRENCY` wins over it.
     pub concurrency: Option<i64>,

@@ -52,6 +52,14 @@ pub fn run_with(action: &str, env: &dyn EnvSource, clock: &dyn Clock) -> Result<
                 "nothing to reset: no sign-out has lowered the number of requests at once".to_string()
             })
         }
+        "end-rate-limit" => {
+            let had = Route::new(store.state_dir()).end_rate_limit()?;
+            Ok(if had {
+                "the rate-limit hold is ended: every process on this machine uses the full number of requests at once again (a learned limit after a sign-out stays)".to_string()
+            } else {
+                "nothing to end: no rate limit holds the route".to_string()
+            })
+        }
         "logout" => {
             let existed = store.delete()?;
             // signing out also forgets the server-revoked record: there is nothing left for it to describe
@@ -71,7 +79,7 @@ pub fn run_with(action: &str, env: &dyn EnvSource, clock: &dyn Clock) -> Result<
             let note = if store.forget_old_keychain() { "\nremoved the Keychain item of an older sign-in" } else { "" };
             Ok(format!("{text}{note}"))
         }
-        other => Err(format!("unknown action '{other}': use login, status, status-check, reset-concurrency or logout")),
+        other => Err(format!("unknown action '{other}': use login, status, status-check, reset-concurrency, end-rate-limit or logout")),
     }
 }
 
@@ -255,7 +263,19 @@ pub fn status_text_at(store: &CredentialStore, now: i64) -> Result<String, Strin
         Some(s) => format!("\nsign-in: the page opened at {} was not finished: run `hoi4-imagegen login`", s.started_at),
         None => String::new(),
     };
-    let warning = format!("{}{lowered}{sign_in}", route.active_fallback(now).map(|f| format!("\nwarning: {}", f.message())).unwrap_or_default());
+    let plan = route.plan_limit.as_ref().map(|l| format!("\nwarning: {}", l.message(now))).unwrap_or_default();
+    let climb = route.ramp.as_ref().map(|r| format!("\nwarning: {}", r.message())).unwrap_or_default();
+    let usage = route
+        .plan_usage
+        .as_ref()
+        .map(|u| route::plan_usage_text(u, now))
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\nplan usage: {t}"))
+        .unwrap_or_default();
+    let warning = format!(
+        "{}{plan}{climb}{usage}{lowered}{sign_in}",
+        route.active_fallback(now).map(|f| format!("\nwarning: {}", f.message())).unwrap_or_default()
+    );
     if let Some(msg) = route.revoked_message() {
         return Ok(format!("{msg}\nno request is made until you sign in again{warning}\nstored in: {}", store.location()));
     }
@@ -412,8 +432,8 @@ mod tests {
     #[test]
     fn the_risk_note_warns_about_concurrent_use_and_says_what_the_tool_now_does() {
         assert!(RISK_NOTE.contains("revoke") && RISK_NOTE.contains("every Codex sign-in") && RISK_NOTE.contains("signs you out of Codex"));
-        assert!(RISK_NOTE.contains("up to ten requests at a time") && RISK_NOTE.contains("HOI4_IMAGEGEN_CHATGPT_CONCURRENCY"));
-        assert!(RISK_NOTE.contains("falls back to one request at a time"));
+        assert!(RISK_NOTE.contains("up to eleven requests at a time") && RISK_NOTE.contains("HOI4_IMAGEGEN_CHATGPT_CONCURRENCY"));
+        assert!(RISK_NOTE.contains("climbs back from one request at a time in steps"));
         assert!(RISK_NOTE.contains(&format!("{} seconds", crate::route::MIN_GAP_SECS)));
         let text = run_with("risk-note", &MapEnv::from_pairs(&[(crate::store::PATH_ENV, "x.json")]), &FixedClock(0)).unwrap();
         assert_eq!(text, RISK_NOTE, "`login-risk-note` prints the same note `login` shows");
