@@ -117,7 +117,7 @@ The family's rules already describe vanilla's form, so the brief only names the 
 | `not signed in: run hoi4-imagegen login` | There are no stored tokens. Run `hoi4-imagegen login`, or use another provider |
 | `the backend rejected the token (401): sign in again`, or the access token expired with no refresh token | The sign-in is no longer valid. Run `hoi4-imagegen login` again |
 | `rate limited by the ChatGPT plan (429)` | The server asked the route to wait, and it still refused after three more tries. Every request on your machine waits for the server's retry time. Retry with the same `idempotency_key`, or use an API provider |
-| `the ChatGPT plan's usage limit is reached` | The plan's usage limit is spent. Wait for it to reset, or use an API provider |
+| `ChatGPT plan limit reached` or `ChatGPT weekly limit reached` | A usage window of your plan is used up. Every request waits until the reset the message names. Wait, run `hoi4-imagegen end-rate-limit` to try sooner, or use an API provider |
 | `warning: the ChatGPT-login route is climbing back after a rate limit` | Nothing to do: after the server's retry time the route goes 1, 2, 4, 8 and back to your number, one step per clean batch |
 | `warning: the ChatGPT-login route dropped to one request at a time` | The backend twice could not verify model access. It goes back to several at a time on its own, at the time the warning names |
 | `every ChatGPT-login slot on this machine is in use` | Other hoi4-imagegen requests used every slot for 10 minutes. Try again shortly. `HOI4_IMAGEGEN_CHATGPT_CONCURRENCY` (default 11, more than 11 needs `HOI4_IMAGEGEN_CHATGPT_CONCURRENCY_CONFIRMED=1`) sets how many requests may run at once |
@@ -168,7 +168,7 @@ The family's rules already describe vanilla's form, so the brief only names the 
 * Project state is in `.hoi4-imagegen/`: `config.toml`, `styles/`, style packs in `packs/`, plans, `ledger.jsonl` and records. The ledger is an append-only list of every reference, setting, hash, reviewer and output. `hoi4.image_ledger` reads it.
 * Working files are in `docs/assets/<feature>/`: source, processed images, prompts, contact sheets and `gfx_handoff.md`.
 * The server writes no log file. Its standard error carries messages for a person, and your AI client shows them in its MCP log.
-* `HOI4_IMAGEGEN_CHATGPT_CONCURRENCY` sets how many ChatGPT-login requests run at once on the machine (default 11; a number above 11 needs a confirmation, see docs/chatgpt-login.md). `hoi4-imagegen reset-concurrency` clears the learned limit that sign-outs by the server set, and `hoi4-imagegen end-rate-limit` ends the hold and the climb after a rate limit. The slot locks and `route-state.json` are in your user data folder, next to the sign-in.
+* `HOI4_IMAGEGEN_CHATGPT_CONCURRENCY` sets how many ChatGPT-login requests run at once on the machine (default 11, and a number above 11 needs a confirmation, see docs/chatgpt-login.md). `hoi4-imagegen reset-concurrency` clears the learned limit that sign-outs by the server set, and `hoi4-imagegen end-rate-limit` ends the hold and the climb after a rate limit. The slot locks and `route-state.json` are in your user data folder, next to the sign-in.
 * `HOI4_IMAGEGEN_RECORD_RESPONSES=<folder>` saves each raw ChatGPT-backend response. Use it only to make a fixture, and read the files before sharing them.
 * Your sign-in and risk-note record are in your user data folder, never in the project.
 
