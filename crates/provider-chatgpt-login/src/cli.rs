@@ -52,6 +52,14 @@ pub fn run_with(action: &str, env: &dyn EnvSource, clock: &dyn Clock) -> Result<
                 "nothing to reset: no sign-out has lowered the number of requests at once".to_string()
             })
         }
+        "end-rate-limit" => {
+            let had = Route::new(store.state_dir()).end_rate_limit()?;
+            Ok(if had {
+                "the rate-limit hold is ended: every process on this machine uses the full number of requests at once again (a learned limit after a sign-out stays)".to_string()
+            } else {
+                "nothing to end: no rate limit holds the route".to_string()
+            })
+        }
         "logout" => {
             let existed = store.delete()?;
             // signing out also forgets the server-revoked record: there is nothing left for it to describe
@@ -71,7 +79,7 @@ pub fn run_with(action: &str, env: &dyn EnvSource, clock: &dyn Clock) -> Result<
             let note = if store.forget_old_keychain() { "\nremoved the Keychain item of an older sign-in" } else { "" };
             Ok(format!("{text}{note}"))
         }
-        other => Err(format!("unknown action '{other}': use login, status, status-check, reset-concurrency or logout")),
+        other => Err(format!("unknown action '{other}': use login, status, status-check, reset-concurrency, end-rate-limit or logout")),
     }
 }
 

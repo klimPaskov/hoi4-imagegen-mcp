@@ -168,7 +168,7 @@ The family's rules already describe vanilla's form, so the brief only names the 
 * Project state is in `.hoi4-imagegen/`: `config.toml`, `styles/`, style packs in `packs/`, plans, `ledger.jsonl` and records. The ledger is an append-only list of every reference, setting, hash, reviewer and output. `hoi4.image_ledger` reads it.
 * Working files are in `docs/assets/<feature>/`: source, processed images, prompts, contact sheets and `gfx_handoff.md`.
 * The server writes no log file. Its standard error carries messages for a person, and your AI client shows them in its MCP log.
-* `HOI4_IMAGEGEN_CHATGPT_CONCURRENCY` sets how many ChatGPT-login requests run at once on the machine (default 11; a number above 11 needs a confirmation, see docs/chatgpt-login.md). `hoi4-imagegen reset-concurrency` clears the learned limit that sign-outs by the server set. The slot locks and `route-state.json` are in your user data folder, next to the sign-in.
+* `HOI4_IMAGEGEN_CHATGPT_CONCURRENCY` sets how many ChatGPT-login requests run at once on the machine (default 11; a number above 11 needs a confirmation, see docs/chatgpt-login.md). `hoi4-imagegen reset-concurrency` clears the learned limit that sign-outs by the server set, and `hoi4-imagegen end-rate-limit` ends the hold and the climb after a rate limit. The slot locks and `route-state.json` are in your user data folder, next to the sign-in.
 * `HOI4_IMAGEGEN_RECORD_RESPONSES=<folder>` saves each raw ChatGPT-backend response. Use it only to make a fixture, and read the files before sharing them.
 * Your sign-in and risk-note record are in your user data folder, never in the project.
 

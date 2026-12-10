@@ -80,6 +80,9 @@ pub enum Command {
     /// Clear the learned limit that sign-outs by the server lowered the number of ChatGPT-login requests at once to, so
     /// the configured number is used again. No project needed.
     ResetConcurrency,
+    /// End the hold and the climb back after a ChatGPT-login rate limit now, so the configured number of requests at
+    /// once is used again. A sign-out and its learned limit stay. No project needed.
+    EndRateLimit,
     /// Sign out of ChatGPT and remove the stored tokens. No project needed.
     Logout,
     /// Check or repair the provenance ledger (`.hoi4-imagegen/ledger.jsonl`). Opens no providers and makes no request.
@@ -283,6 +286,7 @@ pub fn account_action(command: &Command) -> Option<(&str, bool)> {
         Command::LoginStatus { check } => Some((if *check { "status-check" } else { "status" }, false)),
         Command::LoginRiskNote => Some(("risk-note", false)),
         Command::ResetConcurrency => Some(("reset-concurrency", false)),
+        Command::EndRateLimit => Some(("end-rate-limit", false)),
         Command::Logout => Some(("logout", false)),
         Command::ChatgptLogin { action } => Some((action.as_str(), false)),
         _ => None,
@@ -521,6 +525,7 @@ pub fn execute(engine: &Engine, cli: &Cli, out: &mut dyn Write) -> i32 {
         | Command::LoginStatus { .. }
         | Command::LoginRiskNote
         | Command::ResetConcurrency
+        | Command::EndRateLimit
         | Command::Logout
         | Command::ChatgptLogin { .. } => {
             let text = account(&cli.command, &*engine.env, &*engine.clock).map_err(EngineError::invalid)?;

@@ -80,6 +80,8 @@ pub const CONCURRENCY_CONFIRMED_ENV: &str = "HOI4_IMAGEGEN_CHATGPT_CONCURRENCY_C
 pub const AUTO_SIGN_IN_SECS: u64 = 3600;
 /// The command that clears the learned limit, so the route uses the configured number again.
 pub const RESET_COMMAND: &str = "hoi4-imagegen reset-concurrency";
+/// The command that ends the hold and the climb after a rate limit at once. A sign-out and its learned limit stay.
+pub const END_RATE_LIMIT_COMMAND: &str = "hoi4-imagegen end-rate-limit";
 /// A slot that got "Unable to verify model access" waits this long before its next request.
 pub const MODEL_ACCESS_PAUSE_SECS: i64 = 60;
 /// A second "Unable to verify model access" within this many seconds, anywhere on the machine, drops the route to
@@ -195,7 +197,7 @@ impl Ramp {
     /// The warning shown with generations and reports while the route is below its configured number.
     pub fn message(&self) -> String {
         format!(
-            "the ChatGPT-login route is climbing back after a rate limit ({}) at {}: {} request(s) at once now, doubling after each clean batch",
+            "the ChatGPT-login route is climbing back after a rate limit ({}) at {}: {} request(s) at once now, doubling after each clean batch; `{END_RATE_LIMIT_COMMAND}` ends it now",
             self.code, self.at, self.level
         )
     }
@@ -720,6 +722,7 @@ pub fn report(state: &RouteState, setting: &ConcurrencySetting, now: i64) -> Val
             "env": CONCURRENCY_ENV,
             "confirmed_env": CONCURRENCY_CONFIRMED_ENV,
             "reset": RESET_COMMAND,
+            "end_rate_limit": END_RATE_LIMIT_COMMAND,
             "min_gap_secs_per_slot": MIN_GAP_SECS,
         },
         "fallback": fallback,
@@ -858,9 +861,30 @@ impl Route {
         Ok(had)
     }
 
-    /// Forget a recorded revocation and any backoff. Called by a successful `login` and by `logout`. A fall back to one
-    /// request at a time after a rate limit is kept: it ends on its own [`FALLBACK_HOLD_SECS`] after the last one. The
-    /// learned limit after sign-outs is kept too, until [`Route::reset_concurrency`].
+    /// End the hold and the climb after a rate limit now (the user's choice, [`END_RATE_LIMIT_COMMAND`]): the retry
+    /// time, the ramp, a rate-limit fall back an older version recorded, and a hold file the tool wrote for a limit. A
+    /// hold file a person wrote, a recorded sign-out and the learned limit stay. True when something was ended.
+    pub fn end_rate_limit(&self) -> Result<bool, String> {
+        let dir = self.dir.as_deref().ok_or("no state folder for the ChatGPT-login route")?;
+        let mut had = false;
+        self.update(|st| {
+            had |= st.rate_limit.take().is_some();
+            had |= st.ramp.take().is_some();
+            if st.fallback.as_ref().is_some_and(|f| f.reason == FALLBACK_RATE_LIMIT) {
+                st.fallback = None;
+                had = true;
+            }
+        })?;
+        if read_hold(dir).is_some_and(|h| h.reason == "http_429" || h.reason == "usage_limit") {
+            let path = dir.join(HOLD_FILE);
+            with_state_lock(dir, true, || fs::remove_file(&path).map_err(|e| format!("cannot remove {}: {e}", path.display())))?;
+            had = true;
+        }
+        Ok(had)
+    }
+
+    /// Forget a recorded revocation and any backoff. Called by a successful `login` and by `logout`. The learned limit
+    /// after sign-outs is kept, until [`Route::reset_concurrency`].
     pub fn clear(&self) -> Result<(), String> {
         self.update(|st| {
             st.revoked = None;
@@ -1727,7 +1751,7 @@ mod tests {
         assert_eq!(first.hold_message(1000), None, "a short hold is waited out, not refused");
         assert_eq!(
             other.state().ramp.unwrap().message(),
-            "the ChatGPT-login route is climbing back after a rate limit (http_429) at 1970-01-01T00:16:40Z: 1 request(s) at once now, doubling after each clean batch"
+            "the ChatGPT-login route is climbing back after a rate limit (http_429) at 1970-01-01T00:16:40Z: 1 request(s) at once now, doubling after each clean batch; `hoi4-imagegen end-rate-limit` ends it now"
         );
         // slot 0 is busy, so a new caller waits rather than taking slot 2
         let e = other.acquire_within(&CancelToken::new(), &CountingSleeper::default(), Duration::from_secs(1)).unwrap_err();
@@ -1758,6 +1782,32 @@ mod tests {
         route.clear().unwrap();
         assert!(route.state().revoked.is_none());
         assert_eq!(route.effective_concurrency(), 2);
+    }
+
+    #[test]
+    fn end_rate_limit_ends_the_hold_and_the_climb_but_keeps_a_sign_out_and_a_persons_hold() {
+        let d = work_dir();
+        let route = route_at(&d, 11, 1000);
+        let g = route.acquire(&CancelToken::new(), &CountingSleeper::default()).unwrap();
+        g.record_revoked(900, 401, b"", "generation");
+        g.record_limit(1000, 120, "http_429").unwrap();
+        drop(g);
+        // a six-hour fall back as 0.4.8 wrote it is ended too
+        route.update(|s| s.record_fallback_for(1000, FALLBACK_RATE_LIMIT, "http_429", 21_600)).unwrap();
+        assert_eq!(route.effective_concurrency(), 1);
+        let reason = report(&route.state(), &concurrency_setting(&env(&[]), None, None), 1000)["concurrency"]["reason"].as_str().unwrap().to_string();
+        assert!(reason.contains(END_RATE_LIMIT_COMMAND), "status names the command: {reason}");
+        assert!(route.end_rate_limit().unwrap());
+        let st = route.state();
+        assert!(st.rate_limit.is_none() && st.ramp.is_none() && st.fallback.is_none());
+        assert!(!d.path().join(HOLD_FILE).exists(), "the tool's own hold file is removed");
+        assert!(st.revoked.is_some() && st.step_down.is_some(), "a sign-out keeps its own protection");
+        assert_eq!(route.effective_concurrency(), 10, "the configured eleven, less one for the sign-out");
+        assert!(!route.end_rate_limit().unwrap(), "nothing left to end");
+        // a hold a person wrote stays
+        std::fs::write(d.path().join(HOLD_FILE), r#"{"reason":"checking the route"}"#).unwrap();
+        assert!(!route.end_rate_limit().unwrap());
+        assert!(d.path().join(HOLD_FILE).exists());
     }
 
     #[test]
