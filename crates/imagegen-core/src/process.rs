@@ -87,6 +87,10 @@ pub enum Op {
         /// Per-channel tolerance.
         #[serde(default = "default_tolerance")]
         tolerance: u8,
+        /// Also key regions of the key colour that do not touch the border (the inside of a hollow frame) when a
+        /// region has at least this many pixels. Smaller specks of the key colour inside the art stay. Off when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enclosed_min_area: Option<u32>,
     },
     /// Convert colour to luminance, keep alpha (news pictures are black and white).
     Grayscale,
@@ -344,6 +348,9 @@ pub struct StepRecord {
     pub output_size: [u32; 2],
     /// Version of the processing code, bumped when an operation's output could change.
     pub engine: String,
+    /// For `chroma_key` with `enclosed_min_area`: how many enclosed key-colour regions were made transparent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyed_enclosed_regions: Option<u32>,
 }
 
 /// Version string of the processing code recorded with every step.
@@ -365,7 +372,7 @@ pub fn apply(img: &Rgba, op: &Op) -> Result<Rgba> {
             resize_lanczos3(&cropped, *width, *height)
         }
         Op::Defringe { erosion } => defringe(img, *erosion, None),
-        Op::ChromaKey { key, tolerance } => Ok(chroma_key(img, *key, *tolerance)),
+        Op::ChromaKey { key, tolerance, enclosed_min_area } => Ok(chroma_key(img, *key, *tolerance, *enclosed_min_area).0),
         Op::Grayscale => Ok(grayscale(img)),
         Op::SolidAlpha { low, high } => Ok(solid_alpha(img, *low, *high)),
         Op::FlattenOn { background } => Ok(flatten_on(img, *background)),
@@ -480,13 +487,20 @@ pub fn run_chain_limited(img: &Rgba, ops: &[Op], max_upscale: Option<f64>) -> Re
             }
         }
         let input_sha256 = sha256_hex(&current.data);
-        let next = apply(&current, op)?;
+        let (next, keyed_enclosed_regions) = match op {
+            Op::ChromaKey { key, tolerance, enclosed_min_area: Some(min) } => {
+                let (out, n) = chroma_key(&current, *key, *tolerance, Some(*min));
+                (out, Some(n))
+            }
+            _ => (apply(&current, op)?, None),
+        };
         records.push(StepRecord {
             op: op.clone(),
             input_sha256,
             output_sha256: sha256_hex(&next.data),
             output_size: [next.width, next.height],
             engine: ENGINE_VERSION.to_string(),
+            keyed_enclosed_regions,
         });
         current = next;
     }
@@ -753,7 +767,9 @@ fn nearest_core(core: &[bool], w: i64, h: i64, want: &[bool]) -> Vec<Option<usiz
     out
 }
 
-fn chroma_key(img: &Rgba, key: [u8; 3], tolerance: u8) -> Rgba {
+/// Key the border-connected key colour, and with `enclosed_min_area` also every enclosed key-colour region of at least
+/// that many pixels (4-connected). Returns the image and the number of enclosed regions keyed.
+fn chroma_key(img: &Rgba, key: [u8; 3], tolerance: u8, enclosed_min_area: Option<u32>) -> (Rgba, u32) {
     let (w, h) = (img.width as i64, img.height as i64);
     let tol = i16::from(tolerance);
     let matches = |x: i64, y: i64| -> bool {
@@ -779,7 +795,36 @@ fn chroma_key(img: &Rgba, key: [u8; 3], tolerance: u8) -> Rgba {
         out.set_px(x as u32, y as u32, [0, 0, 0, 0]);
         stack.extend([(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]);
     }
-    out
+    let Some(min_area) = enclosed_min_area else { return (out, 0) };
+    let mut keyed = 0u32;
+    let mut region: Vec<(i64, i64)> = Vec::new();
+    for sy in 0..h {
+        for sx in 0..w {
+            if seen[(sy * w + sx) as usize] || !matches(sx, sy) {
+                continue;
+            }
+            region.clear();
+            seen[(sy * w + sx) as usize] = true;
+            stack.push((sx, sy));
+            while let Some((x, y)) = stack.pop() {
+                region.push((x, y));
+                for (nx, ny) in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] {
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h || seen[(ny * w + nx) as usize] || !matches(nx, ny) {
+                        continue;
+                    }
+                    seen[(ny * w + nx) as usize] = true;
+                    stack.push((nx, ny));
+                }
+            }
+            if region.len() as u64 >= u64::from(min_area) {
+                keyed += 1;
+                for &(x, y) in &region {
+                    out.set_px(x as u32, y as u32, [0, 0, 0, 0]);
+                }
+            }
+        }
+    }
+    (out, keyed)
 }
 
 fn solid_alpha(img: &Rgba, low: u8, high: u8) -> Rgba {
@@ -928,10 +973,76 @@ mod tests {
         }
         // a magenta pixel enclosed by the subject must survive
         img.set_px(10, 10, [255, 0, 255, 255]);
-        let out = apply(&img, &Op::ChromaKey { key: [255, 0, 255], tolerance: 10 }).unwrap();
+        let out = apply(&img, &Op::ChromaKey { key: [255, 0, 255], tolerance: 10, enclosed_min_area: None }).unwrap();
         assert_eq!(out.alpha(0, 0), 0);
         assert_eq!(out.alpha(7, 7), 255);
         assert_eq!(out.alpha(10, 10), 255);
+    }
+
+    /// A 32x32 hollow frame, 2 px thick, drawn on magenta, with a 1 px magenta speck inside the frame's border band
+    /// and a 2x2 speck enclosed by a small dark ring in the centre region.
+    fn hollow_frame() -> Rgba {
+        let mut img = Rgba::filled(32, 32, [255, 0, 255, 255]);
+        for i in 4..28 {
+            for t in 0..2 {
+                img.set_px(i, 4 + t, [200, 170, 90, 255]);
+                img.set_px(i, 26 + t, [200, 170, 90, 255]);
+                img.set_px(4 + t, i, [200, 170, 90, 255]);
+                img.set_px(26 + t, i, [200, 170, 90, 255]);
+            }
+        }
+        // a dark 4x4 ring at (14..18) whose 2x2 inside stays magenta: a 4-pixel speck
+        for y in 13..19 {
+            for x in 13..19 {
+                let edge = y == 13 || y == 18 || x == 13 || x == 18;
+                if edge {
+                    img.set_px(x, y, [20, 20, 20, 255]);
+                }
+            }
+        }
+        for y in 14..18 {
+            for x in 14..18 {
+                img.set_px(x, y, [20, 20, 20, 255]);
+            }
+        }
+        img.set_px(15, 15, [255, 0, 255, 255]);
+        img.set_px(16, 15, [255, 0, 255, 255]);
+        img.set_px(15, 16, [255, 0, 255, 255]);
+        img.set_px(16, 16, [255, 0, 255, 255]);
+        img
+    }
+
+    #[test]
+    fn chroma_key_enclosed_keys_a_hollow_frame_centre_and_keeps_small_specks() {
+        let img = hollow_frame();
+        let op = Op::ChromaKey { key: [255, 0, 255], tolerance: 10, enclosed_min_area: Some(16) };
+        let (out, recs) = run_chain(&img, &[op]).unwrap();
+        // outside and the frame's centre are transparent, the frame stays
+        assert_eq!(out.alpha(0, 0), 0);
+        assert_eq!(out.alpha(10, 10), 0);
+        assert_eq!(out.alpha(4, 10), 255);
+        // the 4-pixel speck is below the minimum area and stays opaque magenta
+        assert_eq!(out.px(15, 15), [255, 0, 255, 255]);
+        assert_eq!(recs[0].keyed_enclosed_regions, Some(1));
+        // a minimum of 4 keys the speck too
+        let (out4, recs4) = run_chain(&img, &[Op::ChromaKey { key: [255, 0, 255], tolerance: 10, enclosed_min_area: Some(4) }]).unwrap();
+        assert_eq!(out4.alpha(15, 15), 0);
+        assert_eq!(recs4[0].keyed_enclosed_regions, Some(2));
+    }
+
+    #[test]
+    fn chroma_key_without_the_option_is_byte_identical_to_the_border_flood() {
+        let img = hollow_frame();
+        let (out, recs) = run_chain(&img, &[Op::ChromaKey { key: [255, 0, 255], tolerance: 10, enclosed_min_area: None }]).unwrap();
+        // the centre stays opaque key colour, as before the option existed
+        assert_eq!(out.px(10, 10), [255, 0, 255, 255]);
+        assert_eq!(out.alpha(0, 0), 0);
+        assert_eq!(recs[0].keyed_enclosed_regions, None);
+        // the record and the op serialise exactly as before: no new keys
+        let json = serde_json::to_string(&recs[0]).unwrap();
+        assert!(!json.contains("enclosed"), "{json}");
+        let old: Op = serde_json::from_str(r#"{"op":"chroma_key","key":[255,0,255],"tolerance":10}"#).unwrap();
+        assert_eq!(old, Op::ChromaKey { key: [255, 0, 255], tolerance: 10, enclosed_min_area: None });
     }
 
     #[test]

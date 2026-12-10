@@ -944,7 +944,11 @@ mod tests {
 
     #[test]
     fn only_preparing_steps_are_allowed_and_an_empty_list_is_refused() {
-        assert!(check_pre_steps(&[Op::ChromaKey { key: [255, 0, 255], tolerance: 10 }, Op::TrimToSubject { min_alpha: 16 }]).is_ok());
+        assert!(check_pre_steps(&[
+            Op::ChromaKey { key: [255, 0, 255], tolerance: 10, enclosed_min_area: None },
+            Op::TrimToSubject { min_alpha: 16 }
+        ])
+        .is_ok());
         assert!(check_pre_steps(&[Op::CropToAspect { width: 1, height: 1 }, Op::Defringe { erosion: 1 }]).is_ok());
         assert_eq!(check_pre_steps(&[]).unwrap_err().code(), "chain_steps_empty");
         for bad in [
@@ -1421,6 +1425,7 @@ mod tests {
                 output_sha256: out.clone(),
                 output_size: [1, 1],
                 engine: "t".into(),
+                keyed_enclosed_regions: None,
             });
             prev = out;
         }

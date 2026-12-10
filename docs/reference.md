@@ -116,6 +116,8 @@ A family never changes after the plan. `process`, `validate`, `review` and `inst
 
 A chain is the caller's optional pre-steps followed by the family's mandatory finishing. The caller may add only `chroma_key`, `crop_to_aspect`, `defringe` and `trim_to_subject`, through `pre_steps` on `hoi4.image_process`. Any other step, or an empty list, is refused. The finishing is appended by the tool, recorded with a recipe id and version, and read back by validation and the install gate.
 
+`chroma_key` takes `key` (R, G, B) and `tolerance` (per channel, default 24) and floods the key colour from the image border. A hollow frame drawn on the key colour keeps its centre that way, because the centre does not touch the border. Add `enclosed_min_area` (pixels) to also key every enclosed region of the key colour of at least that size, for example `{"op": "chroma_key", "key": [255, 0, 255], "tolerance": 24, "enclosed_min_area": 64}`. Smaller specks of the key colour inside the art stay opaque. The step record then carries `keyed_enclosed_regions`, the number of regions it keyed. Without the option the output is exactly the border flood.
+
 | Recipe | Families | Finishing (always runs) | Writes |
 |---|---|---|---|
 | `icon` | transparent icons, technology, modifier_stat_icon, gui_texture | trim, fit to the canvas with the profile margin, grayscale where the family needs it. A focus icon also gets its `_shine` sprite entry at install. A technology picture gets its tier numeral when `overlay` asks for one (see below) | one DDS |
