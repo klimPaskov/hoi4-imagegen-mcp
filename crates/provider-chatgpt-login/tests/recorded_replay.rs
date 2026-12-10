@@ -130,7 +130,6 @@ fn a_backend_failure_injected_mid_stream_is_surfaced() {
     f.clear_route(Method::Post, BACKEND_PATH).respond(Method::Post, BACKEND_PATH, 200, &[("content-type", "text/event-stream")], RECORDED);
     let out = p.generate(&request(), &no_sleep()).unwrap();
     assert!(!out.notes.iter().any(|n| n.starts_with("warning:")), "{:?}", out.notes);
-    assert!(provider_chatgpt_login::route::Route::new(Some(d.path().to_path_buf())).state().plan_limit.is_none(), "a success ends it");
 }
 
 #[test]

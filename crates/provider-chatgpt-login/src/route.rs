@@ -291,6 +291,10 @@ pub struct PlanUsage {
     pub seen_epoch: i64,
 }
 
+// `used_percent` is always finite (`plan_usage` drops anything else), so equality is reflexive.
+impl Eq for PlanWindow {}
+impl Eq for PlanUsage {}
+
 /// The plan usage in an answer's headers, if it carries any.
 pub fn plan_usage(header: &dyn Fn(&str) -> Option<String>, now: i64) -> Option<PlanUsage> {
     let num = |name: &str| header(name).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
